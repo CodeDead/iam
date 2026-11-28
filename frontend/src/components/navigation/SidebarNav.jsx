@@ -99,7 +99,9 @@ const NAV_CATEGORIES = [
 ];
 
 function isPathActive(pathname, targetPath) {
-  return targetPath === '/' ? pathname === '/' : pathname.startsWith(targetPath);
+  return targetPath === '/'
+    ? pathname === '/'
+    : pathname === targetPath || pathname.startsWith(`${targetPath}/`);
 }
 
 const SidebarNav = ({ onNavigate }) => {

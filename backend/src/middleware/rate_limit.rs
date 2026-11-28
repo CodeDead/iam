@@ -1,11 +1,11 @@
 use std::{
-    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
+    collections::{HashMap, VecDeque, hash_map::RandomState},
     future::{Future, Ready, ready},
-    hash::{Hash, Hasher},
+    hash::BuildHasher,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -15,7 +15,6 @@ use actix_web::{
     dev::{Service, ServiceRequest, ServiceResponse, Transform, forward_ready},
     http::header::{HeaderName, HeaderValue},
 };
-use tokio::sync::Mutex;
 
 use crate::{common::errors::AppError, config::settings::RateLimitSettings};
 
@@ -26,6 +25,7 @@ const RATE_LIMIT_SHARDS: usize = 16;
 const MAX_TRACKED_KEYS_PER_SHARD: usize = 3_125; // 16 * 3,125 = 50,000 total tracked keys
 const SWEEP_THRESHOLD_PER_SHARD: usize = 64;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const SATURATION_SWEEP_COOLDOWN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cidr {
@@ -129,8 +129,24 @@ impl ProxyTrustConfig {
     }
 }
 
+struct ClientBucket {
+    timestamps: VecDeque<Instant>,
+    last_seen: Instant,
+}
+
+impl ClientBucket {
+    fn new(now: Instant) -> Self {
+        let mut timestamps = VecDeque::new();
+        timestamps.push_back(now);
+        Self {
+            timestamps,
+            last_seen: now,
+        }
+    }
+}
+
 struct RateLimitState {
-    buckets: HashMap<String, VecDeque<Instant>>,
+    buckets: HashMap<String, ClientBucket>,
     last_sweep: Instant,
 }
 
@@ -143,24 +159,25 @@ impl RateLimitState {
     }
 
     fn sweep_stale(&mut self, now: Instant, window: Duration) {
-        self.buckets.retain(|_, timestamps| {
-            while let Some(&front) = timestamps.front() {
+        self.buckets.retain(|_, bucket| {
+            while let Some(&front) = bucket.timestamps.front() {
                 if now.duration_since(front) >= window {
-                    timestamps.pop_front();
+                    bucket.timestamps.pop_front();
                 } else {
                     break;
                 }
             }
-            !timestamps.is_empty()
+            !bucket.timestamps.is_empty()
         });
         self.last_sweep = now;
     }
 }
 
+static SHARD_HASHER: OnceLock<RandomState> = OnceLock::new();
+
 fn shard_index(key: &str) -> usize {
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    (hasher.finish() as usize) % RATE_LIMIT_SHARDS
+    let state = SHARD_HASHER.get_or_init(RandomState::new);
+    (state.hash_one(key) as usize) % RATE_LIMIT_SHARDS
 }
 
 #[derive(Clone)]
@@ -267,7 +284,7 @@ where
         Box::pin(async move {
             let now = Instant::now();
             let retry_after_secs: Option<u64> = {
-                let mut guard = shards[idx].lock().await;
+                let mut guard = shards[idx].lock().unwrap_or_else(|e| e.into_inner());
                 if guard.buckets.len() >= SWEEP_THRESHOLD_PER_SHARD
                     && now.duration_since(guard.last_sweep) >= SWEEP_INTERVAL
                 {
@@ -277,38 +294,55 @@ where
                 if !guard.buckets.contains_key(&client_key)
                     && guard.buckets.len() >= MAX_TRACKED_KEYS_PER_SHARD
                 {
-                    guard.sweep_stale(now, window);
+                    if now.duration_since(guard.last_sweep) >= SATURATION_SWEEP_COOLDOWN {
+                        guard.sweep_stale(now, window);
+                    }
                     if guard.buckets.len() >= MAX_TRACKED_KEYS_PER_SHARD {
-                        // Evict the least-recently-active key in this shard so a flood cannot deny service to new IPs.
-                        if let Some(oldest_key) = guard
+                        // Prefer evicting the least-recently-seen non-rate-limited key so a flood
+                        // cannot reset an actively rate-limited client's bucket first.
+                        let oldest_key = guard
                             .buckets
                             .iter()
-                            .min_by_key(|(_, dq)| dq.back().copied())
-                            .map(|(k, _)| k.clone())
-                        {
+                            .filter(|(_, bucket)| bucket.timestamps.len() < max_requests)
+                            .min_by_key(|(_, bucket)| bucket.last_seen)
+                            .or_else(|| {
+                                guard
+                                    .buckets
+                                    .iter()
+                                    .min_by_key(|(_, bucket)| bucket.last_seen)
+                            })
+                            .map(|(k, _)| k.clone());
+                        if let Some(oldest_key) = oldest_key {
                             guard.buckets.remove(&oldest_key);
                         }
                     }
-                    let timestamps = guard.buckets.entry(client_key).or_default();
-                    timestamps.push_back(now);
+                    guard.buckets.insert(client_key, ClientBucket::new(now));
                     None
                 } else {
-                    let timestamps = guard.buckets.entry(client_key).or_default();
-                    while let Some(&front) = timestamps.front() {
+                    let bucket = guard
+                        .buckets
+                        .entry(client_key)
+                        .or_insert_with(|| ClientBucket {
+                            timestamps: VecDeque::new(),
+                            last_seen: now,
+                        });
+                    bucket.last_seen = now;
+                    while let Some(&front) = bucket.timestamps.front() {
                         if now.duration_since(front) >= window {
-                            timestamps.pop_front();
+                            bucket.timestamps.pop_front();
                         } else {
                             break;
                         }
                     }
-                    if timestamps.len() >= max_requests {
-                        let remaining = timestamps
+                    if bucket.timestamps.len() >= max_requests {
+                        let remaining = bucket
+                            .timestamps
                             .front()
                             .map(|&oldest| window.saturating_sub(now.duration_since(oldest)))
                             .unwrap_or(window);
                         Some(remaining.as_secs().max(1))
                     } else {
-                        timestamps.push_back(now);
+                        bucket.timestamps.push_back(now);
                         None
                     }
                 }
@@ -388,31 +422,39 @@ fn extract_client_ip_addr(req: &HttpRequest, proxy_trust: &ProxyTrustConfig) -> 
     }
 
     // Walk X-Forwarded-For from right to left, peeling off trusted proxy hops to pick
-    // the nearest untrusted client IP appended by our proxy chain.
-    let xff_ips: Vec<IpAddr> = req
+    // the nearest untrusted client IP appended by our proxy chain. Stop immediately if an
+    // unparseable entry is encountered so malformed hops cannot be skipped into spoofed entries.
+    let xff_tokens: Vec<&str> = req
         .headers()
         .get_all(X_FORWARDED_FOR_HEADER)
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
-        .filter_map(parse_ip_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .collect();
 
-    if !xff_ips.is_empty() {
-        for &ip in xff_ips.iter().rev() {
+    if !xff_tokens.is_empty() {
+        let mut rightmost_valid: Option<IpAddr> = None;
+        for token in xff_tokens.iter().rev() {
+            let Some(ip) = parse_ip_str(token) else {
+                return peer_ip.or(rightmost_valid);
+            };
+            if rightmost_valid.is_none() {
+                rightmost_valid = Some(ip);
+            }
             if !proxy_trust.is_trusted_proxy(ip) {
                 return Some(ip);
             }
         }
         // Every hop in X-Forwarded-For is a trusted/private IP: do NOT fall back to the
         // attacker-spoofable leftmost entry; use the direct socket peer (or rightmost hop in tests).
-        return peer_ip.or_else(|| xff_ips.last().copied());
+        return peer_ip.or(rightmost_valid);
     }
 
-    if let Some(x_real_ip) = req
-        .headers()
-        .get(X_REAL_IP_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_ip_str)
+    let mut real_ip_headers = req.headers().get_all(X_REAL_IP_HEADER);
+    if let Some(first) = real_ip_headers.next()
+        && real_ip_headers.next().is_none()
+        && let Some(x_real_ip) = first.to_str().ok().and_then(parse_ip_str)
     {
         return Some(x_real_ip);
     }
@@ -584,6 +626,33 @@ mod tests {
         let req = TestRequest::default()
             .peer_addr(SocketAddr::from(([10, 0, 0, 5], 44321)))
             .insert_header(("X-Forwarded-For", "10.99.99.99, 10.0.0.2"))
+            .to_http_request();
+
+        assert_eq!(
+            extract_client_ip(&req, &proxy_config(true, false)).as_deref(),
+            Some("10.0.0.5")
+        );
+    }
+
+    #[test]
+    fn unparseable_xff_hop_stops_walk_instead_of_trusting_spoofed_left_entries() {
+        let req = TestRequest::default()
+            .peer_addr(SocketAddr::from(([10, 0, 0, 5], 44321)))
+            .insert_header(("X-Forwarded-For", "203.0.113.99, unknown, 10.0.0.2"))
+            .to_http_request();
+
+        assert_eq!(
+            extract_client_ip(&req, &proxy_config(true, false)).as_deref(),
+            Some("10.0.0.5")
+        );
+    }
+
+    #[test]
+    fn ignores_duplicate_x_real_ip_headers() {
+        let req = TestRequest::default()
+            .peer_addr(SocketAddr::from(([10, 0, 0, 5], 44321)))
+            .append_header(("X-Real-IP", "203.0.113.1"))
+            .append_header(("X-Real-IP", "203.0.113.2"))
             .to_http_request();
 
         assert_eq!(

@@ -19,6 +19,8 @@ pub fn configure_routes(
     cfg: &mut web::ServiceConfig,
     settings: &Settings,
     auth_limiter: RateLimitMiddleware,
+    profile_sensitive_limiter: RateLimitMiddleware,
+    org_invite_limiter: RateLimitMiddleware,
     api_limiter: RateLimitMiddleware,
 ) {
     let swagger_enabled = settings.is_swagger_enabled();
@@ -32,8 +34,6 @@ pub fn configure_routes(
     }
 
     let api_scope = web::scope("/api/v1").wrap(api_limiter);
-    let profile_sensitive_limiter = auth_limiter.clone();
-    let org_invite_limiter = auth_limiter.clone();
 
     cfg.service(
         api_scope
@@ -73,6 +73,7 @@ pub fn configure_routes(
                     .service(
                         web::resource("")
                             .guard(guard::Put())
+                            .wrap(profile_sensitive_limiter.clone())
                             .wrap(require_permission("profile.update"))
                             .to(profile_ctrl::update_profile),
                     )

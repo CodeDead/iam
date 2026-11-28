@@ -35,7 +35,7 @@ use crate::{
         },
         user::{
             dao::user::{AccountStatus, User, UserProfileInfo},
-            user_repository::{UserFilter, UserRepository},
+            user_repository::{UserFilter, UserProfilePatch, UserRepository},
         },
     },
     security::{jwt::JwtService, keys::JwtKeyPair},
@@ -44,6 +44,21 @@ use crate::{
 #[derive(Default)]
 pub struct InMemoryUserRepository {
     users: RwLock<HashMap<ObjectId, User>>,
+}
+
+fn apply_profile_patch(profile: &mut UserProfileInfo, patch: UserProfilePatch) {
+    if let Some(phone) = patch.phone {
+        profile.phone = phone;
+    }
+    if let Some(job_title) = patch.job_title {
+        profile.job_title = job_title;
+    }
+    if let Some(department) = patch.department {
+        profile.department = department;
+    }
+    if let Some(bio) = patch.bio {
+        profile.bio = bio;
+    }
 }
 
 #[async_trait]
@@ -184,7 +199,7 @@ impl UserRepository for InMemoryUserRepository {
         last_name: Option<String>,
         email: Option<String>,
         require_email_verification: bool,
-        profile: Option<UserProfileInfo>,
+        profile: Option<UserProfilePatch>,
         now: BsonDateTime,
     ) -> Result<Option<User>, AppError> {
         let mut guard = self.users.write().await;
@@ -216,8 +231,8 @@ impl UserRepository for InMemoryUserRepository {
                 user.status = AccountStatus::PendingVerification;
             }
         }
-        if let Some(profile) = profile {
-            user.profile = profile;
+        if let Some(patch) = profile {
+            apply_profile_patch(&mut user.profile, patch);
         }
         user.updated_at = now;
         Ok(Some(user.clone()))
@@ -230,8 +245,9 @@ impl UserRepository for InMemoryUserRepository {
         last_name: Option<String>,
         email: Option<String>,
         email_verified: Option<bool>,
+        status: Option<AccountStatus>,
         bump_token_version: bool,
-        profile: Option<UserProfileInfo>,
+        profile: Option<UserProfilePatch>,
         now: BsonDateTime,
     ) -> Result<Option<User>, AppError> {
         let mut guard = self.users.write().await;
@@ -258,11 +274,14 @@ impl UserRepository for InMemoryUserRepository {
         if let Some(email_verified) = email_verified {
             user.email_verified = email_verified;
         }
+        if let Some(status) = status {
+            user.status = status;
+        }
         if bump_token_version {
             user.token_version = user.token_version.saturating_add(1);
         }
-        if let Some(profile) = profile {
-            user.profile = profile;
+        if let Some(patch) = profile {
+            apply_profile_patch(&mut user.profile, patch);
         }
         user.updated_at = now;
         Ok(Some(user.clone()))
@@ -324,11 +343,13 @@ impl UserRepository for InMemoryUserRepository {
     async fn record_login(
         &self,
         id: ObjectId,
+        expected_token_version: u64,
         now: BsonDateTime,
     ) -> Result<Option<User>, AppError> {
         let mut guard = self.users.write().await;
         if let Some(user) = guard.get_mut(&id)
             && user.status == AccountStatus::Active
+            && user.token_version == expected_token_version
             && !user.is_temporarily_locked(now)
         {
             user.last_login_at = Some(now);
@@ -351,7 +372,15 @@ impl UserRepository for InMemoryUserRepository {
         let Some(user) = guard.get_mut(&id) else {
             return Ok(None);
         };
-        user.failed_login_attempts = user.failed_login_attempts.saturating_add(1);
+        let expired_prior_lockout = user
+            .locked_until
+            .is_some_and(|until| until.timestamp_millis() <= now.timestamp_millis());
+        if expired_prior_lockout {
+            user.failed_login_attempts = 1;
+            user.locked_until = None;
+        } else {
+            user.failed_login_attempts = user.failed_login_attempts.saturating_add(1);
+        }
         if max_attempts > 0 && user.failed_login_attempts >= max_attempts {
             user.locked_until = Some(lockout_until);
         }
@@ -381,6 +410,18 @@ impl UserRepository for InMemoryUserRepository {
         Ok(self.users.write().await.remove(&id).is_some())
     }
 
+    async fn delete_if_active(&self, id: ObjectId) -> Result<bool, AppError> {
+        let mut guard = self.users.write().await;
+        if guard
+            .get(&id)
+            .is_some_and(|u| u.status == AccountStatus::Active)
+        {
+            guard.remove(&id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn remove_role_from_all_users(
         &self,
         role_id: ObjectId,
@@ -389,16 +430,16 @@ impl UserRepository for InMemoryUserRepository {
         let mut guard = self.users.write().await;
         let now = BsonDateTime::now();
         for user in guard.values_mut() {
-            let before = user.roles.len();
+            if !user.roles.contains(&role_id) {
+                continue;
+            }
             user.roles.retain(|r| *r != role_id);
             if user.roles.is_empty()
                 && let Some(fallback_id) = fallback_role_id
             {
                 user.roles.push(fallback_id);
             }
-            if user.roles.len() != before || fallback_role_id.is_some() {
-                user.updated_at = now;
-            }
+            user.updated_at = now;
         }
         Ok(())
     }
@@ -510,6 +551,23 @@ impl RoleRepository for InMemoryRoleRepository {
     }
 
     async fn find_by_permission_id(&self, permission_id: ObjectId) -> Result<Vec<Role>, AppError> {
+        let mut roles: Vec<Role> = self
+            .roles
+            .read()
+            .await
+            .values()
+            .filter(|r| r.permissions.contains(&permission_id))
+            .cloned()
+            .collect();
+        roles.sort_by(|a, b| a.name.cmp(&b.name));
+        roles.truncate(500);
+        Ok(roles)
+    }
+
+    async fn find_all_by_permission_id(
+        &self,
+        permission_id: ObjectId,
+    ) -> Result<Vec<Role>, AppError> {
         Ok(self
             .roles
             .read()
@@ -618,8 +676,32 @@ impl RoleRepository for InMemoryRoleRepository {
         Ok(Some(role.clone()))
     }
 
+    async fn add_permissions(
+        &self,
+        id: ObjectId,
+        permissions: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.roles.write().await;
+        let Some(role) = guard.get_mut(&id) else {
+            return Ok(false);
+        };
+        for &perm_id in permissions {
+            if !role.permissions.contains(&perm_id) {
+                role.permissions.push(perm_id);
+            }
+        }
+        role.updated_at = now;
+        Ok(true)
+    }
+
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
-        Ok(self.roles.write().await.remove(&id).is_some())
+        let mut guard = self.roles.write().await;
+        if guard.get(&id).is_some_and(|r| !r.is_system) {
+            guard.remove(&id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn remove_permission_from_all_roles(
@@ -789,7 +871,12 @@ impl PermissionRepository for InMemoryPermissionRepository {
     }
 
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
-        Ok(self.permissions.write().await.remove(&id).is_some())
+        let mut guard = self.permissions.write().await;
+        if guard.get(&id).is_some_and(|p| !p.is_system) {
+            guard.remove(&id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn count_all(&self) -> Result<u64, AppError> {
@@ -983,13 +1070,7 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
     }
 
     async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, AppError> {
-        let now_ms = BsonDateTime::now().timestamp_millis();
-        Ok(self
-            .revoked_jtis
-            .read()
-            .await
-            .get(jti)
-            .is_some_and(|&exp_ms| exp_ms > now_ms))
+        Ok(self.revoked_jtis.read().await.contains_key(jti))
     }
 }
 
@@ -1244,6 +1325,46 @@ impl OrganisationRepository for InMemoryOrganisationRepository {
                 .cmp(&a.created_at.timestamp_millis())
         });
         items.truncate(1000);
+        Ok(items)
+    }
+
+    async fn count_active_owned_by_user(&self, user_id: ObjectId) -> Result<u64, AppError> {
+        let count = self
+            .organisations
+            .read()
+            .await
+            .values()
+            .filter(|o| {
+                o.members.iter().any(|m| {
+                    m.user_id == user_id
+                        && m.role
+                            == crate::repository::organisation::dao::organisation::OrganisationMemberRole::Owner
+                        && m.status == OrganisationMemberStatus::Active
+                })
+            })
+            .count() as u64;
+        Ok(count)
+    }
+
+    async fn find_active_owned_by_user(
+        &self,
+        user_id: ObjectId,
+    ) -> Result<Vec<Organisation>, AppError> {
+        let items: Vec<Organisation> = self
+            .organisations
+            .read()
+            .await
+            .values()
+            .filter(|o| {
+                o.members.iter().any(|m| {
+                    m.user_id == user_id
+                        && m.role
+                            == crate::repository::organisation::dao::organisation::OrganisationMemberRole::Owner
+                        && m.status == OrganisationMemberStatus::Active
+                })
+            })
+            .cloned()
+            .collect();
         Ok(items)
     }
 

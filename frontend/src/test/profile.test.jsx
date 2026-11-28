@@ -203,4 +203,30 @@ describe('ProfilePage account deletion', () => {
     });
     expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
   });
+
+  it('keeps user on ProfilePage and shows an error when logoutAll fails', async () => {
+    const user = userEvent.setup();
+    authService.logoutAll.mockRejectedValue({
+      response: {
+        status: 503,
+        data: {
+          success: false,
+          error: { code: 'SERVICE_UNAVAILABLE', message: 'Backend temporarily unavailable' },
+        },
+      },
+    });
+
+    renderWithProviders(<AppRoutes />, {
+      initialEntries: ['/profile'],
+      initialSession: {
+        user: regularUser,
+        permissions: ['profile.read', 'profile.update'],
+      },
+    });
+
+    await user.click(await screen.findByRole('button', { name: /sign out all devices/i }));
+
+    expect(await screen.findByText(/backend temporarily unavailable/i)).toBeInTheDocument();
+    expect(screen.getByText(/personal information/i)).toBeInTheDocument();
+  });
 });

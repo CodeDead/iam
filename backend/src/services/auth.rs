@@ -122,14 +122,10 @@ impl AuthService {
             .map(ToString::to_string);
 
         if let Some(ref org_name) = organisation_name {
-            let char_count = org_name.chars().count();
-            if !(2..=120).contains(&char_count) {
-                return Err(AppError::validation(
-                    "Organisation name must be 2 to 120 characters",
-                    std::collections::HashMap::from([(
-                        "organisation_name".to_string(),
-                        vec!["Organisation name must be 2 to 120 characters".to_string()],
-                    )]),
+            if self.settings.app.require_email_verification {
+                return Err(AppError::bad_request(
+                    "ORGANISATION_REQUIRES_VERIFIED_ACCOUNT",
+                    "Verify your email address before creating an organisation",
                 ));
             }
             if self
@@ -200,7 +196,13 @@ impl AuthService {
                 Ok(created_org) => created_org,
                 Err(err) => {
                     // Compensating rollback so failed org creation never leaves an orphaned user.
-                    let _ = self.user_repo.delete(created_id).await;
+                    if let Err(rollback_err) = self.user_repo.delete(created_id).await {
+                        warn!(
+                            user_id = %created_id,
+                            error = %rollback_err,
+                            "Compensating user rollback failed after organisation creation error"
+                        );
+                    }
                     return Err(err);
                 }
             };
@@ -353,8 +355,11 @@ impl AuthService {
                     .as_warning(),
                 )
                 .await;
-            return Err(AppError::too_many_requests(
-                "Too many failed sign-in attempts; account is temporarily locked. Please try again later.",
+            // Return generic 401 INVALID_CREDENTIALS (matching unknown-email responses) so
+            // repeated failed login probes cannot enumerate registered email addresses.
+            return Err(AppError::unauthorized(
+                "INVALID_CREDENTIALS",
+                "Invalid email or password",
             ));
         }
 
@@ -363,15 +368,15 @@ impl AuthService {
             let max_attempts = self.settings.app.max_failed_login_attempts;
             if max_attempts > 0 {
                 let fail_now = BsonDateTime::now();
-                let lockout_until = chrono_to_bson_dt(
-                    Utc::now()
-                        + Duration::seconds(self.settings.app.account_lockout_seconds as i64),
-                );
+                let lockout_secs =
+                    i64::try_from(self.settings.app.account_lockout_seconds).unwrap_or(900);
+                let lockout_until = chrono_to_bson_dt(Utc::now() + Duration::seconds(lockout_secs));
                 if let Ok(Some(after_fail)) = self
                     .user_repo
                     .record_failed_login(user.id, fail_now, max_attempts, lockout_until)
                     .await
-                    && after_fail.failed_login_attempts == max_attempts
+                    && after_fail.failed_login_attempts >= max_attempts
+                    && after_fail.is_temporarily_locked(fail_now)
                 {
                     self.audit_service
                         .record(
@@ -380,7 +385,7 @@ impl AuthService {
                                 "auth",
                                 format!(
                                     "Temporarily locked account '{}' after {} consecutive failed sign-in attempts",
-                                    user.email, max_attempts
+                                    user.email, after_fail.failed_login_attempts
                                 ),
                             )
                             .with_actor(Some(user.id), Some(user.email.clone()))
@@ -421,14 +426,39 @@ impl AuthService {
 
         ensure_account_can_authenticate(&user)?;
 
-        // Atomic conditional $set prevents overwriting concurrent admin disables/demotions
-        // or concurrent temporary lockouts that occurred while Argon2id verification ran.
+        // Atomic conditional $set prevents overwriting concurrent admin disables/demotions,
+        // password/session revocations, or temporary lockouts that occurred while Argon2id ran.
         let now = BsonDateTime::now();
-        let Some(updated) = self.user_repo.record_login(user.id, now).await? else {
+        let Some(updated) = self
+            .user_repo
+            .record_login(user.id, user.token_version, now)
+            .await?
+        else {
+            self.audit_service
+                .record(
+                    AuditEvent::system(
+                        "auth.login_failed",
+                        "auth",
+                        format!(
+                            "Blocked login attempt for '{}' after concurrent account state change",
+                            user.email
+                        ),
+                    )
+                    .with_actor(Some(user.id), Some(user.email.clone()))
+                    .with_resource(user.id.to_hex(), user.email.clone())
+                    .with_details(json!({
+                        "reason": "concurrent_account_state_change",
+                        "ip_address": ip_address,
+                        "user_agent": user_agent,
+                    }))
+                    .as_warning(),
+                )
+                .await;
             if let Some(latest) = self.user_repo.find_by_id(user.id).await? {
                 if latest.is_temporarily_locked(now) {
-                    return Err(AppError::too_many_requests(
-                        "Too many failed sign-in attempts; account is temporarily locked. Please try again later.",
+                    return Err(AppError::unauthorized(
+                        "INVALID_CREDENTIALS",
+                        "Invalid email or password",
                     ));
                 }
                 ensure_account_can_authenticate(&latest)?;
@@ -613,6 +643,18 @@ impl AuthService {
                 AppError::unauthorized("INVALID_SESSION", "Account associated with token not found")
             })?;
 
+        if let Some(expected_tv) = stored.token_version
+            && expected_tv != user.token_version
+        {
+            self.refresh_token_repo
+                .revoke_family(&stored.family_id)
+                .await?;
+            return Err(AppError::unauthorized(
+                "SESSION_REVOKED",
+                "Authentication session has been revoked; please sign in again",
+            ));
+        }
+
         if let Err(err) = ensure_account_can_authenticate(&user) {
             self.refresh_token_repo.revoke_all_for_user(user.id).await?;
             return Err(err);
@@ -632,6 +674,7 @@ impl AuthService {
             family_id: stored.family_id.clone(),
             transport: stored.transport,
             csrf_token_hash: new_csrf_hash,
+            token_version: Some(user.token_version),
             expires_at: chrono_to_bson_dt(refresh_expires),
             revoked_at: None,
             replaced_by_hash: None,
@@ -646,6 +689,20 @@ impl AuthService {
             .await?;
 
         if !rotated {
+            // Re-check whether the token was concurrently deleted by a legitimate `/auth/logout`
+            // vs. concurrently rotated/revoked. Only trigger global token-reuse revocation if the
+            // token record still exists (indicating concurrent replay/rotation).
+            let still_exists = self
+                .refresh_token_repo
+                .find_by_hash(&token_hash)
+                .await?
+                .is_some();
+            if !still_exists {
+                return Err(AppError::unauthorized(
+                    "INVALID_REFRESH_TOKEN",
+                    "Refresh token is invalid",
+                ));
+            }
             self.refresh_token_repo
                 .revoke_family(&stored.family_id)
                 .await?;
@@ -710,6 +767,73 @@ impl AuthService {
         {
             let token_hash = sha256_hex(raw);
             if let Some(stored) = self.refresh_token_repo.find_by_hash(&token_hash).await? {
+                // Verify session-bound CSRF before mutating state for cookie-transport logouts.
+                if stored.transport == RefreshTokenTransport::Cookie
+                    && presented_transport == Some(RefreshTokenTransport::Cookie)
+                    && let Some(ref expected_csrf_hash) = stored.csrf_token_hash
+                {
+                    let matches_bound_csrf =
+                        presented_csrf
+                            .map(sha256_hex)
+                            .is_some_and(|presented_hash| {
+                                constant_time_eq(expected_csrf_hash, &presented_hash)
+                            });
+                    if !matches_bound_csrf {
+                        return Err(AppError::forbidden(
+                            "CSRF_TOKEN_MISMATCH",
+                            "CSRF validation failed",
+                        ));
+                    }
+                }
+
+                let now = BsonDateTime::now();
+                // Presenting an already-rotated (superseded) refresh token to /logout indicates
+                // replay/theft and must trigger reuse remediation instead of silently deleting the
+                // active family.
+                if stored.replaced_by_hash.is_some() {
+                    self.refresh_token_repo
+                        .revoke_family(&stored.family_id)
+                        .await?;
+                    let _ = self
+                        .user_repo
+                        .increment_token_version(stored.user_id, now)
+                        .await;
+                    self.permission_cache.invalidate_user(stored.user_id).await;
+                    let user_email = self
+                        .user_repo
+                        .find_by_id(stored.user_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|u| u.email);
+                    self.audit_service
+                        .record(
+                            AuditEvent::system(
+                                "auth.refresh_token_reused",
+                                "auth",
+                                "Revoked refresh token reuse detected on logout; token family and active sessions revoked",
+                            )
+                            .with_actor(Some(stored.user_id), user_email.clone())
+                            .with_resource(
+                                stored.user_id.to_hex(),
+                                user_email.unwrap_or_else(|| stored.user_id.to_hex()),
+                            )
+                            .with_details(json!({
+                                "family_id": stored.family_id,
+                                "transport": stored.transport.as_str(),
+                                "via": "logout",
+                            }))
+                            .as_warning(),
+                        )
+                        .await;
+                    if let Some((jti, expires_at)) = access_token_jti {
+                        self.refresh_token_repo
+                            .revoke_access_token_jti(&jti, expires_at)
+                            .await?;
+                    }
+                    return Ok(());
+                }
+
                 if let Some(expected_transport) = presented_transport
                     && stored.transport != expected_transport
                 {
@@ -740,53 +864,45 @@ impl AuthService {
                             .as_warning(),
                         )
                         .await;
+                    // Still revoke any presented access token JTI even when the refresh token
+                    // transport did not match.
+                    if let Some((jti, expires_at)) = access_token_jti {
+                        self.refresh_token_repo
+                            .revoke_access_token_jti(&jti, expires_at)
+                            .await?;
+                    }
                     return Ok(());
                 }
 
-                if stored.transport == RefreshTokenTransport::Cookie
-                    && let Some(ref expected_csrf_hash) = stored.csrf_token_hash
-                {
-                    let matches_bound_csrf =
-                        presented_csrf
-                            .map(sha256_hex)
-                            .is_some_and(|presented_hash| {
-                                constant_time_eq(expected_csrf_hash, &presented_hash)
-                            });
-                    if !matches_bound_csrf {
-                        return Err(AppError::forbidden(
-                            "CSRF_TOKEN_MISMATCH",
-                            "CSRF validation failed",
-                        ));
-                    }
-                }
-
-                self.refresh_token_repo
-                    .delete_family(&stored.family_id)
-                    .await?;
-                let user_email = self
-                    .user_repo
-                    .find_by_id(stored.user_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|u| u.email);
-                let label = user_email
-                    .clone()
-                    .unwrap_or_else(|| stored.user_id.to_hex());
-                self.audit_service
-                    .record(
-                        AuditEvent::system(
-                            "auth.logout",
-                            "auth",
-                            format!("User '{label}' signed out"),
+                if !stored.is_expired(now) {
+                    self.refresh_token_repo
+                        .delete_family(&stored.family_id)
+                        .await?;
+                    let user_email = self
+                        .user_repo
+                        .find_by_id(stored.user_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|u| u.email);
+                    let label = user_email
+                        .clone()
+                        .unwrap_or_else(|| stored.user_id.to_hex());
+                    self.audit_service
+                        .record(
+                            AuditEvent::system(
+                                "auth.logout",
+                                "auth",
+                                format!("User '{label}' signed out"),
+                            )
+                            .with_actor(Some(stored.user_id), user_email)
+                            .with_resource(stored.user_id.to_hex(), label)
+                            .with_details(json!({
+                                "transport": stored.transport.as_str(),
+                            })),
                         )
-                        .with_actor(Some(stored.user_id), user_email)
-                        .with_resource(stored.user_id.to_hex(), label)
-                        .with_details(json!({
-                            "transport": stored.transport.as_str(),
-                        })),
-                    )
-                    .await;
+                        .await;
+                }
             }
         }
 
@@ -800,12 +916,14 @@ impl AuthService {
 
     pub async fn logout_all(&self, actor: &AuthenticatedUser) -> Result<(), AppError> {
         let now = BsonDateTime::now();
-        self.refresh_token_repo
-            .delete_all_for_user(actor.user_id)
-            .await?;
+        // Bump token_version before deleting refresh tokens so any concurrent refresh
+        // or login in flight immediately observes the revocation.
         let _ = self
             .user_repo
             .increment_token_version(actor.user_id, now)
+            .await?;
+        self.refresh_token_repo
+            .delete_all_for_user(actor.user_id)
             .await?;
         self.permission_cache.invalidate_user(actor.user_id).await;
 
@@ -863,6 +981,7 @@ impl AuthService {
             family_id,
             transport,
             csrf_token_hash,
+            token_version: Some(user.token_version),
             expires_at: chrono_to_bson_dt(refresh_expires),
             revoked_at: None,
             replaced_by_hash: None,

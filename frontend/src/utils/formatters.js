@@ -33,7 +33,7 @@ export function groupPermissionsByResource(permissions) {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([resource, items]) => ({
       resource,
-      items: items.sort((a, b) => a.action.localeCompare(b.action)),
+      items: items.sort((a, b) => String(a.action || '').localeCompare(String(b.action || ''))),
     }));
 }
 

@@ -30,6 +30,12 @@ pub fn validate_dto<T: Validate>(dto: &T) -> Result<(), AppError> {
 }
 
 pub fn validate_password_strength(password: &str) -> Result<(), ValidationError> {
+    if password.chars().any(char::is_control) {
+        let mut err = ValidationError::new("password_control_chars");
+        err.message = Some("Password must not contain control characters".into());
+        return Err(err);
+    }
+
     let char_count = password.chars().count();
     if !(8..=128).contains(&char_count) {
         let mut err = ValidationError::new("password_length");
@@ -42,7 +48,7 @@ pub fn validate_password_strength(password: &str) -> Result<(), ValidationError>
     let has_digit = password.chars().any(|c| c.is_ascii_digit());
     let has_special = password
         .chars()
-        .any(|c| !c.is_ascii_alphanumeric() && !c.is_whitespace());
+        .any(|c| !c.is_alphanumeric() && !c.is_whitespace());
 
     if !(has_upper && has_lower && has_digit && has_special) {
         let mut err = ValidationError::new("password_complexity");

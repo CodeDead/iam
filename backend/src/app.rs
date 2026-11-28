@@ -36,6 +36,8 @@ pub struct AppState {
     pub jwt_service: Arc<JwtService>,
     pub permission_cache: PermissionCache,
     pub auth_limiter: RateLimitMiddleware,
+    pub profile_limiter: RateLimitMiddleware,
+    pub org_invite_limiter: RateLimitMiddleware,
     pub api_limiter: RateLimitMiddleware,
     pub user_repo: Arc<dyn UserRepository>,
     pub role_repo: Arc<dyn RoleRepository>,
@@ -73,6 +75,16 @@ impl AppState {
             settings.rate_limit.auth_requests_per_minute,
             proxy_trust.clone(),
         );
+        let profile_limiter = RateLimitMiddleware::per_minute(
+            settings.rate_limit.enabled,
+            settings.rate_limit.auth_requests_per_minute,
+            proxy_trust.clone(),
+        );
+        let org_invite_limiter = RateLimitMiddleware::per_minute(
+            settings.rate_limit.enabled,
+            settings.rate_limit.auth_requests_per_minute,
+            proxy_trust.clone(),
+        );
         let api_limiter = RateLimitMiddleware::per_minute(
             settings.rate_limit.enabled,
             settings.rate_limit.api_requests_per_minute,
@@ -100,6 +112,7 @@ impl AppState {
             Arc::clone(&organisation_repo),
             permission_cache.clone(),
             audit_service.clone(),
+            settings.app.require_email_verification,
         );
 
         let role_service = RoleService::new(
@@ -150,6 +163,8 @@ impl AppState {
             jwt_service,
             permission_cache,
             auth_limiter,
+            profile_limiter,
+            org_invite_limiter,
             api_limiter,
             user_repo,
             role_repo,
@@ -169,12 +184,15 @@ impl AppState {
     }
 
     pub async fn from_mongodb(mut settings: Settings) -> Result<Self, AppError> {
-        let mongo = MongoDb::connect(
+        let mongo_result = MongoDb::connect(
             &settings.mongodb,
             settings.app.audit_log_retention_days,
             settings.jwt.revoked_token_retention_seconds,
         )
-        .await?;
+        .await;
+        // Zeroize MongoDB URI (which may contain credentials) regardless of connect outcome.
+        settings.mongodb.uri.zeroize();
+        let mongo = mongo_result?;
         let keys = JwtKeyPair::from_settings(&settings)?;
         let jwt_service = Arc::new(JwtService::new(keys, &settings.jwt));
 
@@ -195,16 +213,17 @@ impl AppState {
         let audit_repo: Arc<dyn AuditLogRepository> =
             Arc::new(MongoAuditLogRepository::new(&mongo.database));
 
-        seed_system_rbac(
+        let seed_result = seed_system_rbac(
             &permission_repo,
             &role_repo,
             &user_repo,
             &settings.bootstrap,
         )
-        .await?;
+        .await;
 
-        // Zeroize bootstrap password in memory after startup seeding completes.
+        // Zeroize bootstrap password in memory even if startup seeding fails.
         settings.bootstrap.super_admin_password.zeroize();
+        seed_result?;
         let settings = Arc::new(settings);
 
         Ok(Self::from_repositories(
@@ -270,6 +289,16 @@ pub fn configure_app_services(cfg: &mut web::ServiceConfig, state: web::Data<App
         settings.rate_limit.auth_requests_per_minute,
         proxy_trust.clone(),
     );
+    let profile_limiter = state.profile_limiter.with_config(
+        settings.rate_limit.enabled,
+        settings.rate_limit.auth_requests_per_minute,
+        proxy_trust.clone(),
+    );
+    let org_invite_limiter = state.org_invite_limiter.with_config(
+        settings.rate_limit.enabled,
+        settings.rate_limit.auth_requests_per_minute,
+        proxy_trust.clone(),
+    );
     let api_limiter = state.api_limiter.with_config(
         settings.rate_limit.enabled,
         settings.rate_limit.api_requests_per_minute,
@@ -294,5 +323,14 @@ pub fn configure_app_services(cfg: &mut web::ServiceConfig, state: web::Data<App
         .app_data(web::QueryConfig::default().error_handler(|_err, _req| {
             AppError::bad_request("INVALID_QUERY_PARAMETERS", "Invalid query parameters").into()
         }))
-        .configure(|sc| configure_routes(sc, &settings, auth_limiter, api_limiter));
+        .configure(|sc| {
+            configure_routes(
+                sc,
+                &settings,
+                auth_limiter,
+                profile_limiter,
+                org_invite_limiter,
+                api_limiter,
+            )
+        });
 }

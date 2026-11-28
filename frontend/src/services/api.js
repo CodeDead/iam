@@ -7,6 +7,7 @@ let accessToken = null;
 let csrfTokenMemory = null;
 let refreshPromise = null;
 let authEpoch = 0;
+let isLoggingOut = false;
 
 // Cross-tab auth coordination state (in-memory only).
 const AUTH_REFRESH_LOCK_NAME = 'codedead-iam-auth-refresh';
@@ -47,6 +48,10 @@ function handleBroadcastMessage(event) {
   }
 
   if (message.type === 'AUTH_REFRESHED' && message.payload?.access_token) {
+    // Reject late or stale refresh broadcasts while logging out or sent prior to logout.
+    if (isLoggingOut || (typeof message.sentAt === 'number' && message.sentAt < lastLoggedOutAt)) {
+      return;
+    }
     lastSyncedSession = message.payload;
     lastSyncedAt = Date.now();
     setAuthTokens({
@@ -102,7 +107,7 @@ export function broadcastAuthRefreshed(data) {
     return;
   }
   try {
-    channel.postMessage({ type: 'AUTH_REFRESHED', payload: data });
+    channel.postMessage({ type: 'AUTH_REFRESHED', payload: data, sentAt: Date.now() });
   } catch {
     // Ignore closed/unsupported channel errors.
   }
@@ -155,6 +160,15 @@ export function setAuthTokens({ accessToken: nextAccess, csrfToken: nextCsrf }) 
   }
 }
 
+export function establishAuthSession({ accessToken: nextAccess, csrfToken: nextCsrf }) {
+  // Bump epoch and discard any in-flight startup refresh so a stale refresh cannot overwrite
+  // or clear the freshly established login/register session.
+  authEpoch += 1;
+  refreshPromise = null;
+  isLoggingOut = false;
+  setAuthTokens({ accessToken: nextAccess, csrfToken: nextCsrf });
+}
+
 export function getAccessToken() {
   return accessToken;
 }
@@ -173,6 +187,7 @@ export function clearAuthTokens() {
 export function resetCrossTabSyncState() {
   authEpoch += 1;
   refreshPromise = null;
+  isLoggingOut = false;
   lastSyncedSession = null;
   lastSyncedAt = 0;
   lastLoggedOutAt = 0;
@@ -190,6 +205,7 @@ export function resetCrossTabSyncState() {
 
 export async function coordinateLogout(logoutFn) {
   // Bump epoch before awaiting network so any in-flight refresh cannot resurrect the session.
+  isLoggingOut = true;
   authEpoch += 1;
   refreshPromise = null;
   lastSyncedSession = null;
@@ -201,18 +217,31 @@ export async function coordinateLogout(logoutFn) {
       ? navigator.locks
       : null;
 
+  let finalized = false;
+  const finalizeLogout = () => {
+    if (finalized) return;
+    finalized = true;
+    clearAuthTokens();
+    broadcastAuthLoggedOut();
+    isLoggingOut = false;
+  };
+
   const runLogout = async () => {
     try {
       await logoutFn();
     } finally {
-      clearAuthTokens();
+      finalizeLogout();
     }
   };
 
-  if (webLocks) {
-    return webLocks.request(AUTH_REFRESH_LOCK_NAME, runLogout);
+  try {
+    if (webLocks) {
+      return await webLocks.request(AUTH_REFRESH_LOCK_NAME, runLogout);
+    }
+    return await runLogout();
+  } finally {
+    finalizeLogout();
   }
-  return runLogout();
 }
 
 export const apiClient = axios.create({
@@ -238,7 +267,11 @@ export const refreshClient = axios.create({
 const AUTH_NO_REFRESH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout'];
 
 function shouldSkipRefresh(url = '') {
-  return AUTH_NO_REFRESH_PATHS.some((path) => url.includes(path));
+  if (typeof url !== 'string' || !url) {
+    return false;
+  }
+  const pathOnly = url.split(/[?#]/)[0].replace(/\/+$/, '');
+  return AUTH_NO_REFRESH_PATHS.some((path) => pathOnly === path || pathOnly.endsWith(path));
 }
 
 async function executeHttpRefresh() {
@@ -372,11 +405,12 @@ export async function performTokenRefresh() {
     return refreshPromise;
   }
 
+  const startEpoch = authEpoch;
   const activePromise = (async () => {
     try {
       return await runCoordinatedRefresh();
     } catch (err) {
-      if (err?.code === 'AUTH_ABORTED') {
+      if (err?.code === 'AUTH_ABORTED' || authEpoch !== startEpoch) {
         throw err;
       }
       if (!isTransientRefreshError(err)) {
@@ -448,6 +482,8 @@ function assertJsonApiResponse(response) {
 
   return response;
 }
+
+refreshClient.interceptors.response.use((response) => assertJsonApiResponse(response));
 
 apiClient.interceptors.response.use(
   (response) => assertJsonApiResponse(response),

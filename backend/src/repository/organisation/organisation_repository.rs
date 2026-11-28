@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    options::FindOptions,
+    options::{CountOptions, FindOptions},
 };
 
 use crate::{
@@ -40,6 +42,11 @@ pub trait OrganisationRepository: Send + Sync {
     async fn find_by_id(&self, id: ObjectId) -> Result<Option<Organisation>, AppError>;
     async fn find_by_name(&self, name: &str) -> Result<Option<Organisation>, AppError>;
     async fn find_by_member_user_id(
+        &self,
+        user_id: ObjectId,
+    ) -> Result<Vec<Organisation>, AppError>;
+    async fn count_active_owned_by_user(&self, user_id: ObjectId) -> Result<u64, AppError>;
+    async fn find_active_owned_by_user(
         &self,
         user_id: ObjectId,
     ) -> Result<Vec<Organisation>, AppError>;
@@ -111,6 +118,42 @@ impl OrganisationRepository for MongoOrganisationRepository {
         Ok(items)
     }
 
+    async fn count_active_owned_by_user(&self, user_id: ObjectId) -> Result<u64, AppError> {
+        let count = self
+            .collection
+            .count_documents(doc! {
+                "members": {
+                    "$elemMatch": {
+                        "user_id": user_id,
+                        "role": "owner",
+                        "status": OrganisationMemberStatus::Active.as_str(),
+                    }
+                }
+            })
+            .await?;
+        Ok(count)
+    }
+
+    async fn find_active_owned_by_user(
+        &self,
+        user_id: ObjectId,
+    ) -> Result<Vec<Organisation>, AppError> {
+        let cursor = self
+            .collection
+            .find(doc! {
+                "members": {
+                    "$elemMatch": {
+                        "user_id": user_id,
+                        "role": "owner",
+                        "status": OrganisationMemberStatus::Active.as_str(),
+                    }
+                }
+            })
+            .await?;
+        let items: Vec<Organisation> = cursor.try_collect().await?;
+        Ok(items)
+    }
+
     async fn find_all(
         &self,
         filter: &OrganisationFilter,
@@ -124,7 +167,13 @@ impl OrganisationRepository for MongoOrganisationRepository {
             }
         }
 
-        let total = self.collection.count_documents(query.clone()).await?;
+        let query_timeout = Duration::from_secs(10);
+        let count_opts = CountOptions::builder().max_time(query_timeout).build();
+        let total = self
+            .collection
+            .count_documents(query.clone())
+            .with_options(count_opts)
+            .await?;
         let sort_field = match filter.sort_by.as_str() {
             "name" | "created_at" | "updated_at" => filter.sort_by.as_str(),
             _ => "created_at",
@@ -132,11 +181,22 @@ impl OrganisationRepository for MongoOrganisationRepository {
         let sort_dir = filter.sort_order.unwrap_or(SortOrder::Desc).as_mongo_dir();
         let limit = i64::try_from(filter.limit).unwrap_or(100);
 
-        let options = FindOptions::builder()
-            .skip(filter.skip)
-            .limit(limit)
-            .sort(doc! { sort_field: sort_dir })
-            .build();
+        let options = if sort_field == "name" {
+            FindOptions::builder()
+                .skip(filter.skip)
+                .limit(limit)
+                .sort(doc! { sort_field: sort_dir })
+                .collation(case_insensitive_collation())
+                .max_time(query_timeout)
+                .build()
+        } else {
+            FindOptions::builder()
+                .skip(filter.skip)
+                .limit(limit)
+                .sort(doc! { sort_field: sort_dir })
+                .max_time(query_timeout)
+                .build()
+        };
 
         let cursor = self.collection.find(query).with_options(options).await?;
         let items: Vec<Organisation> = cursor.try_collect().await?;

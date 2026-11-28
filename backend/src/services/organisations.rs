@@ -83,6 +83,7 @@ impl OrganisationService {
     ) -> Result<PaginatedResponse<OrganisationResponse>, AppError> {
         actor.require_permission("organisations.read")?;
         let can_read_users = actor.has_permission("users.read");
+        let has_global_manage = actor.has_permission("organisations.manage_members");
         let pagination = PaginationParams {
             page: query.page,
             page_size: query.page_size,
@@ -103,8 +104,9 @@ impl OrganisationService {
         let items = orgs
             .into_iter()
             .map(|org| {
-                let is_org_manager = active_member_role(&org, actor.user_id)
-                    .is_some_and(OrganisationMemberRole::can_manage_members);
+                let is_org_manager = has_global_manage
+                    || active_member_role(&org, actor.user_id)
+                        .is_some_and(OrganisationMemberRole::can_manage_members);
                 build_organisation_response(org, &user_map, can_read_users, is_org_manager)
             })
             .collect();
@@ -138,11 +140,12 @@ impl OrganisationService {
         }
 
         let user_map = self.load_member_users(std::slice::from_ref(&org)).await?;
+        let can_manage_org = is_org_manager || actor.has_permission("organisations.manage_members");
         Ok(build_organisation_response(
             org,
             &user_map,
             actor.has_permission("users.read"),
-            is_org_manager,
+            can_manage_org,
         ))
     }
 
@@ -181,16 +184,10 @@ impl OrganisationService {
         };
 
         if !has_global_create && include_creator {
-            let existing = self
+            let owned_count = self
                 .organisation_repo
-                .find_by_member_user_id(actor.user_id)
-                .await?;
-            let owned_count = existing
-                .iter()
-                .filter(|org| {
-                    active_member_role(org, actor.user_id) == Some(OrganisationMemberRole::Owner)
-                })
-                .count();
+                .count_active_owned_by_user(actor.user_id)
+                .await? as usize;
             if owned_count >= MAX_SELF_SERVICE_OWNED_ORGANISATIONS {
                 return Err(AppError::conflict(
                     "ORGANISATION_LIMIT_REACHED",
@@ -465,7 +462,7 @@ impl OrganisationService {
             updated,
             &user_map,
             actor.has_permission("users.read"),
-            is_owner,
+            is_owner || actor.has_permission("organisations.manage_members"),
         ))
     }
 
@@ -677,6 +674,19 @@ impl OrganisationService {
             OrganisationMemberStatus::Invited
         };
 
+        if requested_role == OrganisationMemberRole::Owner
+            && status == OrganisationMemberStatus::Active
+            && target_user.status != AccountStatus::Active
+        {
+            return Err(AppError::validation(
+                "An active organisation owner must have an active user account",
+                HashMap::from([(
+                    "role".to_string(),
+                    vec!["Inactive or locked users cannot be assigned as an active organisation owner".to_string()],
+                )]),
+            ));
+        }
+
         org.members.push(OrganisationMember {
             user_id: target_user.id,
             role: requested_role,
@@ -822,10 +832,37 @@ impl OrganisationService {
         let next_status = req.status.unwrap_or(previous_status);
         let next_role = req.role.unwrap_or(previous_role);
 
+        if next_status == previous_status && next_role == previous_role {
+            let user_map = self.load_member_users(std::slice::from_ref(&org)).await?;
+            return Ok(build_organisation_response(
+                org,
+                &user_map,
+                actor.has_permission("users.read"),
+                is_org_manager || has_global_manage,
+            ));
+        }
+
         let was_active_owner = previous_role == OrganisationMemberRole::Owner
             && previous_status == OrganisationMemberStatus::Active;
         let still_active_owner = next_role == OrganisationMemberRole::Owner
             && next_status == OrganisationMemberStatus::Active;
+
+        if !was_active_owner && still_active_owner {
+            let target_account_active = self
+                .user_repo
+                .find_by_id(target_uid)
+                .await?
+                .is_some_and(|u| u.status == AccountStatus::Active);
+            if !target_account_active {
+                return Err(AppError::validation(
+                    "An active organisation owner must have an active user account",
+                    HashMap::from([(
+                        "role".to_string(),
+                        vec!["Inactive or locked users cannot be promoted to active organisation owner".to_string()],
+                    )]),
+                ));
+            }
+        }
 
         if was_active_owner && !still_active_owner && active_owner_count <= 1 {
             return Err(AppError::conflict(
@@ -1163,10 +1200,12 @@ impl OrganisationService {
             return Ok(HashMap::new());
         }
         let id_vec: Vec<ObjectId> = unique_ids.into_iter().collect();
-        let found = self.user_repo.find_by_ids(&id_vec).await?;
-        let mut users = HashMap::with_capacity(found.len());
-        for user in found {
-            users.insert(user.id, user);
+        let mut users = HashMap::with_capacity(id_vec.len());
+        for chunk in id_vec.chunks(1_000) {
+            let found = self.user_repo.find_by_ids(chunk).await?;
+            for user in found {
+                users.insert(user.id, user);
+            }
         }
         Ok(users)
     }
@@ -1179,7 +1218,7 @@ pub async fn validate_user_memberships_for_account_delete(
     target_user_id: ObjectId,
 ) -> Result<(), AppError> {
     let orgs = organisation_repo
-        .find_by_member_user_id(target_user_id)
+        .find_active_owned_by_user(target_user_id)
         .await?;
 
     let mut blocked_orgs: Vec<String> = Vec::new();
@@ -1219,7 +1258,8 @@ pub async fn validate_user_memberships_for_account_delete(
 }
 
 /// Phase 2 (post-deletion): Auto-deletes solo organisations where `target_user_id` was the
-/// active owner with no other active members, then pulls the deleted user from all remaining orgs.
+/// active owner with no other active members, ensures no concurrently modified org is left
+/// ownerless, then pulls the deleted user from all remaining orgs.
 pub async fn finalize_user_memberships_on_account_delete(
     organisation_repo: &Arc<dyn OrganisationRepository>,
     audit_service: &AuditService,
@@ -1227,7 +1267,7 @@ pub async fn finalize_user_memberships_on_account_delete(
     target_user_id: ObjectId,
 ) -> Result<(), AppError> {
     let orgs = organisation_repo
-        .find_by_member_user_id(target_user_id)
+        .find_active_owned_by_user(target_user_id)
         .await?;
 
     for org in &orgs {
@@ -1268,6 +1308,106 @@ pub async fn finalize_user_memberships_on_account_delete(
                         .as_warning(),
                     )
                     .await;
+                continue;
+            }
+        }
+
+        // Guard against TOCTOU races (e.g. concurrent invitation acceptance or co-owner departure):
+        // if pulling `target_user_id` would leave an active organisation with zero active owners,
+        // promote the longest-standing active admin (or active member) to Owner before removal.
+        for _ in 0..5 {
+            let Some(mut latest) = organisation_repo.find_by_id(org.id).await? else {
+                break;
+            };
+            let has_other_active_owner = latest.members.iter().any(|m| {
+                m.user_id != target_user_id
+                    && m.role == OrganisationMemberRole::Owner
+                    && m.status == OrganisationMemberStatus::Active
+            });
+            if has_other_active_owner {
+                break;
+            }
+            let successor_idx = latest
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.user_id != target_user_id && m.status == OrganisationMemberStatus::Active
+                })
+                .min_by_key(|(_, m)| {
+                    let rank = match m.role {
+                        OrganisationMemberRole::Owner => 0_u8,
+                        OrganisationMemberRole::Admin => 1_u8,
+                        OrganisationMemberRole::Member => 2_u8,
+                    };
+                    (rank, m.joined_at.timestamp_millis())
+                })
+                .map(|(idx, _)| idx);
+
+            let Some(idx) = successor_idx else {
+                // No other active members exist now; attempt version-guarded solo auto-delete.
+                // If another member concurrently accepted an invite (version changed), retry so
+                // the new active member is promoted instead of leaving an ownerless org.
+                if organisation_repo
+                    .delete_if_version(latest.id, latest.version)
+                    .await?
+                {
+                    audit_service
+                        .record(
+                            AuditEvent::by_actor(
+                                actor,
+                                "organisation.deleted",
+                                "organisation",
+                                format!(
+                                    "Auto-deleted solo organisation '{}' on owner account deletion",
+                                    latest.name
+                                ),
+                            )
+                            .with_resource(latest.id.to_hex(), latest.name.clone())
+                            .with_details(json!({
+                                "name": latest.name,
+                                "reason": "sole_active_owner_account_deleted",
+                                "removed_user_id": target_user_id.to_hex(),
+                            }))
+                            .as_warning(),
+                        )
+                        .await;
+                    break;
+                }
+                continue;
+            };
+
+            let promoted_uid = latest.members[idx].user_id;
+            latest.members[idx].role = OrganisationMemberRole::Owner;
+            latest.updated_at = BsonDateTime::now();
+            match organisation_repo.update(&latest).await {
+                Ok(updated_org) => {
+                    audit_service
+                        .record(
+                            AuditEvent::by_actor(
+                                actor,
+                                "organisation.member_updated",
+                                "organisation",
+                                format!(
+                                    "Auto-promoted active member to owner in '{}' to prevent ownerless organisation after account deletion",
+                                    updated_org.name
+                                ),
+                            )
+                            .with_resource(updated_org.id.to_hex(), updated_org.name.clone())
+                            .with_details(json!({
+                                "member_user_id": promoted_uid.to_hex(),
+                                "role": "owner",
+                                "reason": "concurrent_owner_account_deleted",
+                            }))
+                            .as_warning(),
+                        )
+                        .await;
+                    break;
+                }
+                Err(AppError::Conflict { ref code, .. }) if code == "CONCURRENT_MODIFICATION" => {
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
     }

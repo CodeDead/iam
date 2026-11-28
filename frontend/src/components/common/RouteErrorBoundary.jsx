@@ -12,6 +12,10 @@ class RouteErrorBoundary extends Component {
     return { hasError: true };
   }
 
+  componentDidCatch(error, errorInfo) {
+    console.error('RouteErrorBoundary caught an error:', error, errorInfo);
+  }
+
   componentDidUpdate(prevProps) {
     if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
       this.setState({ hasError: false });

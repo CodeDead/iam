@@ -4,7 +4,7 @@ use crate::{
     app::AppState,
     common::{
         errors::AppError,
-        responses::{ApiResponse, EmptyData},
+        responses::{ApiResponse, EmptyData, ErrorResponse},
     },
     middleware::AuthenticatedUser,
     web::{
@@ -40,7 +40,12 @@ pub async fn get_profile(
     security(("bearer_auth" = [])),
     request_body = UpdateProfileRequest,
     responses(
-        (status = 200, description = "Profile updated", body = ApiResponse<UserResponse>)
+        (status = 200, description = "Profile updated", body = ApiResponse<UserResponse>),
+        (status = 400, description = "Current password required or incorrect when changing email", body = ErrorResponse),
+        (status = 403, description = "Account is no longer active", body = ErrorResponse),
+        (status = 409, description = "Email already in use or last active Super Administrator protected", body = ErrorResponse),
+        (status = 422, description = "Validation error", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn update_profile(
@@ -75,7 +80,11 @@ pub async fn update_profile(
     security(("bearer_auth" = [])),
     request_body = ChangePasswordRequest,
     responses(
-        (status = 200, description = "Password changed successfully", body = ApiResponse<EmptyData>)
+        (status = 200, description = "Password changed successfully", body = ApiResponse<EmptyData>),
+        (status = 400, description = "Current password incorrect or new password unchanged", body = ErrorResponse),
+        (status = 403, description = "Account is no longer active", body = ErrorResponse),
+        (status = 422, description = "Validation error", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn change_password(
@@ -107,8 +116,10 @@ pub async fn change_password(
     request_body = DeleteAccountRequest,
     responses(
         (status = 200, description = "Account permanently deleted", body = ApiResponse<EmptyData>),
-        (status = 400, description = "Current password is incorrect"),
-        (status = 409, description = "Cannot delete the last active Super Administrator or last active owner of a shared organisation")
+        (status = 400, description = "Current password is incorrect", body = ErrorResponse),
+        (status = 403, description = "Account is no longer active", body = ErrorResponse),
+        (status = 409, description = "Cannot delete the last active Super Administrator or last active owner of a shared organisation", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn delete_account(

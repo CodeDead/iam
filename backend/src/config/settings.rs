@@ -6,44 +6,35 @@ use serde::Deserialize;
 use crate::{common::errors::AppError, middleware::rate_limit::Cidr};
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub environment: String,
     pub require_email_verification: bool,
     pub permission_cache_ttl_seconds: u64,
-    #[serde(default)]
     pub enable_swagger_ui: Option<bool>,
-    #[serde(default = "default_audit_log_retention_days")]
     pub audit_log_retention_days: u64,
-    #[serde(default = "default_true")]
     pub allow_body_refresh_tokens: bool,
-    #[serde(default = "default_true")]
     pub reject_browser_origin_for_body_tokens: bool,
-    #[serde(default = "default_argon2_max_concurrency")]
     pub argon2_max_concurrency: usize,
-    #[serde(default = "default_max_failed_login_attempts")]
     pub max_failed_login_attempts: u32,
-    #[serde(default = "default_account_lockout_seconds")]
     pub account_lockout_seconds: u64,
 }
 
-fn default_audit_log_retention_days() -> u64 {
-    90
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_argon2_max_concurrency() -> usize {
-    8
-}
-
-fn default_max_failed_login_attempts() -> u32 {
-    5
-}
-
-fn default_account_lockout_seconds() -> u64 {
-    900
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            environment: "development".to_string(),
+            require_email_verification: false,
+            permission_cache_ttl_seconds: 30,
+            enable_swagger_ui: None,
+            audit_log_retention_days: 90,
+            allow_body_refresh_tokens: true,
+            reject_browser_origin_for_body_tokens: true,
+            argon2_max_concurrency: 8,
+            max_failed_login_attempts: 5,
+            account_lockout_seconds: 900,
+        }
+    }
 }
 
 fn default_trusted_proxy_cidrs() -> Vec<String> {
@@ -58,21 +49,45 @@ fn default_trusted_proxy_cidrs() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct ServerSettings {
     pub host: String,
     pub port: u16,
     pub frontend_url: String,
     pub allowed_origins: Vec<String>,
-    #[serde(default)]
     pub allowed_body_token_origins: Vec<String>,
 }
 
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            frontend_url: "http://localhost:5173".to_string(),
+            allowed_origins: vec!["http://localhost:5173".to_string()],
+            allowed_body_token_origins: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
+#[serde(default)]
 pub struct MongoDbSettings {
     pub uri: String,
     pub database: String,
     pub max_pool_size: u32,
     pub min_pool_size: u32,
+}
+
+impl Default for MongoDbSettings {
+    fn default() -> Self {
+        Self {
+            uri: "mongodb://localhost:27017".to_string(),
+            database: "user_management".to_string(),
+            max_pool_size: 50,
+            min_pool_size: 5,
+        }
+    }
 }
 
 impl fmt::Debug for MongoDbSettings {
@@ -87,22 +102,33 @@ impl fmt::Debug for MongoDbSettings {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct JwtSettings {
     pub issuer: String,
     pub audience: String,
     pub access_token_ttl: i64,
     pub refresh_token_ttl: i64,
-    #[serde(default = "default_revoked_token_retention_seconds")]
     pub revoked_token_retention_seconds: u64,
     pub private_key_path: String,
     pub public_key_path: String,
 }
 
-fn default_revoked_token_retention_seconds() -> u64 {
-    3_600
+impl Default for JwtSettings {
+    fn default() -> Self {
+        Self {
+            issuer: "user-management-api".to_string(),
+            audience: "user-management-client".to_string(),
+            access_token_ttl: 900,
+            refresh_token_ttl: 604_800,
+            revoked_token_retention_seconds: 3_600,
+            private_key_path: String::new(),
+            public_key_path: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct CookieSettings {
     pub refresh_cookie_name: String,
     pub csrf_cookie_name: String,
@@ -111,25 +137,60 @@ pub struct CookieSettings {
     pub domain: String,
 }
 
+impl Default for CookieSettings {
+    fn default() -> Self {
+        Self {
+            refresh_cookie_name: "refresh_token".to_string(),
+            csrf_cookie_name: "csrf_token".to_string(),
+            secure: false,
+            same_site: "Lax".to_string(),
+            domain: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct RateLimitSettings {
     pub enabled: bool,
     pub auth_requests_per_minute: u32,
     pub api_requests_per_minute: u32,
-    #[serde(default)]
     pub trust_proxy_headers: bool,
-    #[serde(default)]
     pub trust_cf_connecting_ip: bool,
-    #[serde(default = "default_trusted_proxy_cidrs")]
     pub trusted_proxy_cidrs: Vec<String>,
 }
 
+impl Default for RateLimitSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auth_requests_per_minute: 30,
+            api_requests_per_minute: 300,
+            trust_proxy_headers: false,
+            trust_cf_connecting_ip: false,
+            trusted_proxy_cidrs: default_trusted_proxy_cidrs(),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
+#[serde(default)]
 pub struct BootstrapSettings {
     pub super_admin_email: String,
     pub super_admin_password: String,
     pub super_admin_first_name: String,
     pub super_admin_last_name: String,
+}
+
+impl Default for BootstrapSettings {
+    fn default() -> Self {
+        Self {
+            super_admin_email: "admin@example.com".to_string(),
+            super_admin_password: String::new(),
+            super_admin_first_name: "System".to_string(),
+            super_admin_last_name: "Administrator".to_string(),
+        }
+    }
 }
 
 impl fmt::Debug for BootstrapSettings {
@@ -150,7 +211,8 @@ impl fmt::Debug for BootstrapSettings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub app: AppSettings,
     pub server: ServerSettings,
@@ -161,80 +223,27 @@ pub struct Settings {
     pub bootstrap: BootstrapSettings,
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            app: AppSettings {
-                environment: "development".to_string(),
-                require_email_verification: false,
-                permission_cache_ttl_seconds: 30,
-                enable_swagger_ui: None,
-                audit_log_retention_days: default_audit_log_retention_days(),
-                allow_body_refresh_tokens: true,
-                reject_browser_origin_for_body_tokens: true,
-                argon2_max_concurrency: default_argon2_max_concurrency(),
-                max_failed_login_attempts: default_max_failed_login_attempts(),
-                account_lockout_seconds: default_account_lockout_seconds(),
-            },
-            server: ServerSettings {
-                host: "127.0.0.1".to_string(),
-                port: 8080,
-                frontend_url: "http://localhost:5173".to_string(),
-                allowed_origins: vec!["http://localhost:5173".to_string()],
-                allowed_body_token_origins: Vec::new(),
-            },
-            mongodb: MongoDbSettings {
-                uri: "mongodb://localhost:27017".to_string(),
-                database: "user_management".to_string(),
-                max_pool_size: 50,
-                min_pool_size: 5,
-            },
-            jwt: JwtSettings {
-                issuer: "user-management-api".to_string(),
-                audience: "user-management-client".to_string(),
-                access_token_ttl: 900,
-                refresh_token_ttl: 604_800,
-                revoked_token_retention_seconds: default_revoked_token_retention_seconds(),
-                private_key_path: String::new(),
-                public_key_path: String::new(),
-            },
-            cookie: CookieSettings {
-                refresh_cookie_name: "refresh_token".to_string(),
-                csrf_cookie_name: "csrf_token".to_string(),
-                secure: false,
-                same_site: "Lax".to_string(),
-                domain: String::new(),
-            },
-            rate_limit: RateLimitSettings {
-                enabled: true,
-                auth_requests_per_minute: 30,
-                api_requests_per_minute: 300,
-                trust_proxy_headers: false,
-                trust_cf_connecting_ip: false,
-                trusted_proxy_cidrs: default_trusted_proxy_cidrs(),
-            },
-            bootstrap: BootstrapSettings {
-                super_admin_email: "admin@example.com".to_string(),
-                super_admin_password: String::new(),
-                super_admin_first_name: "System".to_string(),
-                super_admin_last_name: "Administrator".to_string(),
-            },
-        }
-    }
-}
+const MAX_ACCESS_TOKEN_TTL_SECONDS: i64 = 86_400; // 24 hours
+const MAX_REFRESH_TOKEN_TTL_SECONDS: i64 = 31_536_000; // 365 days
+const MAX_ACCOUNT_LOCKOUT_SECONDS: u64 = 2_592_000; // 30 days
+const MAX_AUDIT_LOG_RETENTION_DAYS: u64 = (i32::MAX as u64) / 86_400; // MongoDB TTL expireAfterSeconds 32-bit int ceiling
+const MAX_REVOKED_TOKEN_RETENTION_SECONDS: u64 = i32::MAX as u64;
 
 impl Settings {
     pub fn load() -> Result<Self, AppError> {
         let _ = dotenvy::dotenv();
 
-        let builder = Config::builder()
-            .add_source(File::with_name("config/default").required(false))
-            .add_source(File::with_name("config/local").required(false));
+        let has_default = std::path::Path::new("config/default.toml").exists();
+        let has_local = std::path::Path::new("config/local.toml").exists();
 
-        let has_config_files = std::path::Path::new("config/default.toml").exists()
-            || std::path::Path::new("config/local.toml").exists();
-
-        let mut settings: Self = if has_config_files {
+        let mut settings: Self = if has_default || has_local {
+            let mut builder = Config::builder();
+            if has_default {
+                builder = builder.add_source(File::with_name("config/default").required(true));
+            }
+            if has_local {
+                builder = builder.add_source(File::with_name("config/local").required(true));
+            }
             let built = builder
                 .build()
                 .map_err(|e| AppError::Internal(format!("Failed to load configuration: {e}")))?;
@@ -268,10 +277,32 @@ impl Settings {
             ));
         }
 
-        if self.jwt.access_token_ttl <= 0 || self.jwt.refresh_token_ttl <= 0 {
-            return Err(AppError::Internal(
-                "JWT token TTL values must be positive".to_string(),
-            ));
+        if self.jwt.access_token_ttl <= 0
+            || self.jwt.access_token_ttl > MAX_ACCESS_TOKEN_TTL_SECONDS
+        {
+            return Err(AppError::Internal(format!(
+                "JWT_ACCESS_TOKEN_TTL must be between 1 and {MAX_ACCESS_TOKEN_TTL_SECONDS} seconds"
+            )));
+        }
+
+        if self.jwt.refresh_token_ttl <= 0
+            || self.jwt.refresh_token_ttl > MAX_REFRESH_TOKEN_TTL_SECONDS
+        {
+            return Err(AppError::Internal(format!(
+                "JWT_REFRESH_TOKEN_TTL must be between 1 and {MAX_REFRESH_TOKEN_TTL_SECONDS} seconds"
+            )));
+        }
+
+        if self.jwt.revoked_token_retention_seconds > MAX_REVOKED_TOKEN_RETENTION_SECONDS {
+            return Err(AppError::Internal(format!(
+                "REVOKED_TOKEN_RETENTION_SECONDS must be at most {MAX_REVOKED_TOKEN_RETENTION_SECONDS} seconds"
+            )));
+        }
+
+        if self.app.audit_log_retention_days > MAX_AUDIT_LOG_RETENTION_DAYS {
+            return Err(AppError::Internal(format!(
+                "AUDIT_LOG_RETENTION_DAYS must be at most {MAX_AUDIT_LOG_RETENTION_DAYS} days"
+            )));
         }
 
         if !(1..=64).contains(&self.app.argon2_max_concurrency) {
@@ -280,11 +311,40 @@ impl Settings {
             ));
         }
 
-        if self.app.max_failed_login_attempts > 0 && self.app.account_lockout_seconds == 0 {
+        if self.app.max_failed_login_attempts > 0
+            && (self.app.account_lockout_seconds == 0
+                || self.app.account_lockout_seconds > MAX_ACCOUNT_LOCKOUT_SECONDS)
+        {
+            return Err(AppError::Internal(format!(
+                "AUTH_ACCOUNT_LOCKOUT_SECONDS must be between 1 and {MAX_ACCOUNT_LOCKOUT_SECONDS} when AUTH_MAX_FAILED_LOGIN_ATTEMPTS > 0"
+            )));
+        }
+
+        if self.rate_limit.enabled
+            && (self.rate_limit.auth_requests_per_minute == 0
+                || self.rate_limit.api_requests_per_minute == 0)
+        {
             return Err(AppError::Internal(
-                "AUTH_ACCOUNT_LOCKOUT_SECONDS must be positive when AUTH_MAX_FAILED_LOGIN_ATTEMPTS > 0"
+                "RATE_LIMIT_AUTH_PER_MINUTE and RATE_LIMIT_API_PER_MINUTE must be positive when RATE_LIMIT_ENABLED=true"
                     .to_string(),
             ));
+        }
+
+        if !is_valid_cookie_name(&self.cookie.refresh_cookie_name)
+            || !is_valid_cookie_name(&self.cookie.csrf_cookie_name)
+            || self.cookie.refresh_cookie_name == self.cookie.csrf_cookie_name
+        {
+            return Err(AppError::Internal(
+                "Cookie names must be non-empty, distinct, valid RFC 6265 token names".to_string(),
+            ));
+        }
+
+        let trimmed_domain = self.cookie.domain.trim();
+        if !trimmed_domain.is_empty() && !is_valid_cookie_domain(trimmed_domain) {
+            return Err(AppError::Internal(format!(
+                "COOKIE_DOMAIN '{}' is not a valid cookie domain",
+                self.cookie.domain
+            )));
         }
 
         let is_forbidden_origin_str = |origin: &str| {
@@ -303,6 +363,30 @@ impl Settings {
                 "Wildcard '*' and 'null' CORS origins are forbidden with credentialed requests"
                     .to_string(),
             ));
+        }
+
+        // Prevent web origins from also appearing in ALLOWED_BODY_TOKEN_ORIGINS.
+        if self.app.allow_body_refresh_tokens && !self.server.allowed_body_token_origins.is_empty()
+        {
+            let web_origins: std::collections::HashSet<String> = self
+                .server
+                .allowed_origins
+                .iter()
+                .chain(std::iter::once(&self.server.frontend_url))
+                .map(|o| o.trim().trim_end_matches('/').to_ascii_lowercase())
+                .filter(|o| !o.is_empty())
+                .collect();
+            for body_origin in &self.server.allowed_body_token_origins {
+                let normalized = body_origin
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                if web_origins.contains(&normalized) {
+                    return Err(AppError::Internal(format!(
+                        "Origin '{body_origin}' cannot appear in both web origins (FRONTEND_URL/ALLOWED_ORIGINS) and ALLOWED_BODY_TOKEN_ORIGINS"
+                    )));
+                }
+            }
         }
 
         let normalized_same_site = self.cookie.same_site.trim().to_ascii_lowercase();
@@ -338,34 +422,24 @@ impl Settings {
                     "COOKIE_SECURE must be true in production".to_string(),
                 ));
             }
-            if self
-                .server
-                .frontend_url
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("http://")
-            {
+            if !is_valid_https_origin(&self.server.frontend_url) {
                 return Err(AppError::Internal(format!(
-                    "Insecure HTTP origin '{}' is forbidden in FRONTEND_URL in production",
+                    "FRONTEND_URL '{}' must be a valid https:// origin in production",
                     self.server.frontend_url
                 )));
             }
             for origin in &self.server.allowed_origins {
-                let normalized = origin.trim().to_ascii_lowercase();
-                if normalized.starts_with("http://") {
+                if !is_valid_https_origin(origin) {
                     return Err(AppError::Internal(format!(
-                        "Insecure HTTP origin '{}' is forbidden in ALLOWED_ORIGINS in production",
+                        "ALLOWED_ORIGINS entry '{}' must be a valid https:// origin in production",
                         origin
                     )));
                 }
             }
             for origin in &self.server.allowed_body_token_origins {
-                let normalized = origin.trim().trim_end_matches('/').to_ascii_lowercase();
-                if normalized.starts_with("http://")
-                    && !is_allowed_local_webview_http_origin(&normalized)
-                {
+                if !is_valid_body_token_origin_in_prod(origin) {
                     return Err(AppError::Internal(format!(
-                        "Insecure HTTP origin '{}' is forbidden in ALLOWED_BODY_TOKEN_ORIGINS in production (only https://, custom WebView schemes, or loopback WebView origins like http://tauri.localhost are permitted)",
+                        "Origin '{}' is forbidden in ALLOWED_BODY_TOKEN_ORIGINS in production (only https://, custom WebView schemes, or loopback WebView origins like http://tauri.localhost are permitted)",
                         origin
                     )));
                 }
@@ -376,12 +450,119 @@ impl Settings {
     }
 }
 
+fn is_valid_cookie_domain(domain: &str) -> bool {
+    let bare = domain.strip_prefix('.').unwrap_or(domain);
+    !bare.is_empty()
+        && bare.len() <= 253
+        && !bare.starts_with('.')
+        && !bare.ends_with('.')
+        && !bare.contains("..")
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_origin_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 literal: [::1] or [::1]:8080
+        let Some((host, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return match after {
+            "" => true,
+            port_part => port_part
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0)),
+        };
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => {
+            !host.is_empty() && !port.contains(':') && port.parse::<u16>().is_ok_and(|n| n > 0)
+        }
+        None => true,
+    }
+}
+
+fn is_valid_https_origin(raw: &str) -> bool {
+    let normalized = raw.trim().trim_end_matches('/');
+    let Some(authority) = normalized
+        .strip_prefix("https://")
+        .or_else(|| normalized.strip_prefix("HTTPS://"))
+    else {
+        return false;
+    };
+    is_valid_origin_authority(authority)
+}
+
 fn is_allowed_local_webview_http_origin(normalized: &str) -> bool {
     let Some(host_port) = normalized.strip_prefix("http://") else {
         return false;
     };
+    if !is_valid_origin_authority(host_port) {
+        return false;
+    }
+    if let Some(rest) = host_port.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(host, _)| host == "::1");
+    }
     let host = host_port.split(':').next().unwrap_or_default();
     matches!(host, "tauri.localhost" | "localhost" | "127.0.0.1")
+}
+
+fn is_valid_body_token_origin_in_prod(raw: &str) -> bool {
+    let normalized = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+    if normalized.starts_with("https://") {
+        return is_valid_https_origin(raw);
+    }
+    if normalized.starts_with("http://") {
+        return is_allowed_local_webview_http_origin(&normalized);
+    }
+    let Some((scheme, authority)) = normalized.split_once("://") else {
+        return false;
+    };
+    let valid_scheme = !scheme.is_empty()
+        && !matches!(scheme, "file" | "javascript" | "data" | "blob" | "about")
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    valid_scheme && is_valid_origin_authority(authority)
 }
 
 fn parse_bool_env(name: &str, val: &str) -> Result<Option<bool>, AppError> {
@@ -494,8 +675,23 @@ fn apply_env_overrides(settings: &mut Settings) -> Result<(), AppError> {
     if let Ok(val) = env::var("FRONTEND_URL") {
         let trimmed = val.trim().trim_end_matches('/').to_string();
         if !trimmed.is_empty() {
+            let previous_frontend = settings.server.frontend_url.trim().trim_end_matches('/');
+            let only_default_origin = settings.server.allowed_origins.is_empty()
+                || (settings.server.allowed_origins.len() == 1
+                    && settings.server.allowed_origins[0]
+                        .trim()
+                        .trim_end_matches('/')
+                        .eq_ignore_ascii_case(previous_frontend));
             settings.server.frontend_url = trimmed.clone();
-            settings.server.allowed_origins = vec![trimmed];
+            if only_default_origin {
+                settings.server.allowed_origins = vec![trimmed];
+            } else if !settings.server.allowed_origins.iter().any(|o| {
+                o.trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(&trimmed)
+            }) {
+                settings.server.allowed_origins.push(trimmed);
+            }
         }
     }
     if let Ok(val) = env::var("ALLOWED_ORIGINS") {

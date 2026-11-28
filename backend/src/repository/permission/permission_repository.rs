@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    options::{FindOneAndUpdateOptions, FindOptions, ReturnDocument},
+    options::{CountOptions, FindOneAndUpdateOptions, FindOptions, ReturnDocument},
 };
 
 use crate::{
@@ -111,7 +113,13 @@ impl PermissionRepository for MongoPermissionRepository {
             }
         }
 
-        let total = self.collection.count_documents(query.clone()).await?;
+        let query_timeout = Duration::from_secs(10);
+        let count_opts = CountOptions::builder().max_time(query_timeout).build();
+        let total = self
+            .collection
+            .count_documents(query.clone())
+            .with_options(count_opts)
+            .await?;
 
         let sort_field = match filter.sort_by.as_str() {
             "name" | "resource" | "action" | "created_at" | "updated_at" => filter.sort_by.as_str(),
@@ -124,6 +132,7 @@ impl PermissionRepository for MongoPermissionRepository {
             .skip(filter.skip)
             .limit(limit)
             .sort(doc! { sort_field: sort_dir })
+            .max_time(query_timeout)
             .build();
 
         let cursor = self.collection.find(query).with_options(options).await?;
@@ -177,7 +186,10 @@ impl PermissionRepository for MongoPermissionRepository {
     }
 
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
-        let res = self.collection.delete_one(doc! { "_id": id }).await?;
+        let res = self
+            .collection
+            .delete_one(doc! { "_id": id, "is_system": false })
+            .await?;
         Ok(res.deleted_count > 0)
     }
 

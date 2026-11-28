@@ -168,6 +168,8 @@ impl PermissionService {
                 "Protected system permissions cannot be modified",
             ));
         }
+        self.ensure_actor_can_manage_custom_permission(actor, &perm)
+            .await?;
 
         let previous_name = perm.name.clone();
         let new_resource = req
@@ -178,6 +180,12 @@ impl PermissionService {
             .action
             .map(|a| a.trim().to_lowercase())
             .unwrap_or_else(|| perm.action.clone());
+        if !actor.is_super_admin && (new_resource != perm.resource || new_action != perm.action) {
+            return Err(AppError::forbidden(
+                "PRIVILEGE_ESCALATION_DENIED",
+                "Only a Super Administrator can rename a permission's resource or action",
+            ));
+        }
         let new_name = format!("{new_resource}.{new_action}");
         let new_description = req
             .description
@@ -242,6 +250,8 @@ impl PermissionService {
                 "Protected system permissions cannot be deleted",
             ));
         }
+        self.ensure_actor_can_manage_custom_permission(actor, &perm)
+            .await?;
 
         let deleted = self.permission_repo.delete(perm_id).await?;
         if !deleted {
@@ -289,5 +299,46 @@ impl PermissionService {
             .find_by_id(id)
             .await?
             .ok_or_else(|| AppError::not_found("PERMISSION_NOT_FOUND", "Permission not found"))
+    }
+
+    async fn ensure_actor_can_manage_custom_permission(
+        &self,
+        actor: &AuthenticatedUser,
+        perm: &Permission,
+    ) -> Result<(), AppError> {
+        if actor.is_super_admin {
+            return Ok(());
+        }
+        if !actor.has_permission(&perm.name) {
+            return Err(AppError::forbidden(
+                "PRIVILEGE_ESCALATION_DENIED",
+                format!(
+                    "Cannot modify or delete permission '{}' that you do not hold",
+                    perm.name
+                ),
+            ));
+        }
+        let roles = self.role_repo.find_all_by_permission_id(perm.id).await?;
+        for role in roles {
+            if role.is_system {
+                return Err(AppError::forbidden(
+                    "PRIVILEGE_ESCALATION_DENIED",
+                    "Only a Super Administrator can modify or delete a permission assigned to a system role",
+                ));
+            }
+            let role_perms = self.permission_repo.find_by_ids(&role.permissions).await?;
+            for rp in role_perms {
+                if !actor.has_permission(&rp.name) {
+                    return Err(AppError::forbidden(
+                        "PRIVILEGE_ESCALATION_DENIED",
+                        format!(
+                            "Cannot modify or delete permission '{}' because it affects a role holding permission '{}' that you do not hold",
+                            perm.name, rp.name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }

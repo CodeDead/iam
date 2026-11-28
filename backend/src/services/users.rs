@@ -49,6 +49,7 @@ pub struct UserService {
     organisation_repo: Arc<dyn OrganisationRepository>,
     permission_cache: PermissionCache,
     audit_service: AuditService,
+    require_email_verification: bool,
 }
 
 impl UserService {
@@ -61,6 +62,7 @@ impl UserService {
         organisation_repo: Arc<dyn OrganisationRepository>,
         permission_cache: PermissionCache,
         audit_service: AuditService,
+        require_email_verification: bool,
     ) -> Self {
         Self {
             user_repo,
@@ -70,6 +72,7 @@ impl UserService {
             organisation_repo,
             permission_cache,
             audit_service,
+            require_email_verification,
         }
     }
 
@@ -231,23 +234,18 @@ impl UserService {
         }
         self.ensure_actor_can_manage_target(actor, &user).await?;
 
-        if actor.user_id == user_id
-            && !actor.is_super_admin
-            && req.email_verified == Some(true)
-            && !user.email_verified
-        {
-            return Err(AppError::forbidden(
-                "SELF_EMAIL_VERIFICATION_FORBIDDEN",
-                "Users cannot mark their own email address as verified",
-            ));
-        }
-
         let previous_email = user.email.clone();
         let next_first_name = req.first_name.map(|s| s.trim().to_string());
         let next_last_name = req.last_name.map(|s| s.trim().to_string());
         let next_email = if let Some(email) = req.email {
             let normalized = normalize_email(&email);
             if normalized != user.email {
+                if actor.user_id == user_id && !actor.is_super_admin {
+                    return Err(AppError::forbidden(
+                        "SELF_EMAIL_CHANGE_FORBIDDEN",
+                        "Use the profile endpoint with current password confirmation to change your own email address",
+                    ));
+                }
                 if self.user_repo.find_by_email(&normalized).await?.is_some() {
                     return Err(AppError::conflict(
                         "EMAIL_ALREADY_EXISTS",
@@ -262,13 +260,34 @@ impl UserService {
             None
         };
         let email_changed = next_email.is_some();
+
+        if actor.user_id == user_id
+            && !actor.is_super_admin
+            && req.email_verified == Some(true)
+            && (!user.email_verified || email_changed)
+        {
+            return Err(AppError::forbidden(
+                "SELF_EMAIL_VERIFICATION_FORBIDDEN",
+                "Users cannot mark their own email address as verified",
+            ));
+        }
+
         let next_email_verified = if email_changed {
             // Reset verification when an admin changes a user's email unless explicitly re-verified.
             Some(req.email_verified.unwrap_or(false))
         } else {
             req.email_verified
         };
-        let next_profile = req.profile.map(UserProfileInfo::from);
+        let transition_to_pending = email_changed
+            && self.require_email_verification
+            && !next_email_verified.unwrap_or(false)
+            && user.status == AccountStatus::Active;
+        if transition_to_pending && self.user_has_super_admin_role(&user).await? {
+            self.ensure_not_last_active_super_admin().await?;
+        }
+        let next_status = transition_to_pending.then_some(AccountStatus::PendingVerification);
+        let profile_updated = req.profile.is_some();
+        let next_profile = req.profile.map(|p| p.into_patch());
 
         let updated = self
             .user_repo
@@ -278,6 +297,7 @@ impl UserService {
                 next_last_name,
                 next_email,
                 next_email_verified,
+                next_status,
                 email_changed,
                 next_profile,
                 BsonDateTime::now(),
@@ -305,6 +325,7 @@ impl UserService {
                     "first_name": updated.first_name,
                     "last_name": updated.last_name,
                     "email_verified": updated.email_verified,
+                    "profile_updated": profile_updated,
                 })),
             )
             .await;
@@ -494,6 +515,11 @@ impl UserService {
             self.ensure_not_last_active_super_admin().await?;
         }
 
+        let previous_roles = self.role_repo.find_by_ids(&user.roles).await?;
+        let mut previous_role_names: Vec<String> =
+            previous_roles.into_iter().map(|r| r.name).collect();
+        previous_role_names.sort();
+
         let new_role_ids: Vec<ObjectId> = new_roles.iter().map(|r| r.id).collect();
         let updated = self
             .user_repo
@@ -519,6 +545,7 @@ impl UserService {
                 )
                 .with_resource(updated.id.to_hex(), updated.email.clone())
                 .with_details(json!({
+                    "previous_roles": previous_role_names,
                     "roles": role_names,
                 })),
             )

@@ -34,11 +34,20 @@ const RolesPage = () => {
   const [allPermissions, setAllPermissions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [catalogError, setCatalogError] = useState(null);
   const [reloadTick, setReloadTick] = useState(0);
 
   const [search, setSearch] = useState('');
   const [debouncedSearch] = useDebouncedValue(search, 300);
+  const [prevDebouncedSearch, setPrevDebouncedSearch] = useState(debouncedSearch);
   const [page, setPage] = useState(1);
+
+  if (prevDebouncedSearch !== debouncedSearch) {
+    setPrevDebouncedSearch(debouncedSearch);
+    if (page !== 1) {
+      setPage(1);
+    }
+  }
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingRole, setEditingRole] = useState(null);
@@ -75,10 +84,13 @@ const RolesPage = () => {
     let active = true;
     fetchAllPages((catalogPage) => permissionService.list({ page: catalogPage, page_size: 100 }))
       .then((items) => {
-        if (active) setAllPermissions(items);
+        if (active) {
+          setAllPermissions(items);
+          setCatalogError(null);
+        }
       })
       .catch((err) => {
-        if (active) setError(extractApiError(err, 'Failed to load permissions catalog'));
+        if (active) setCatalogError(extractApiError(err, 'Failed to load permissions catalog'));
       });
     return () => {
       active = false;
@@ -134,6 +146,7 @@ const RolesPage = () => {
       />
 
       <ErrorAlert error={error} onClose={() => setError(null)} />
+      <ErrorAlert error={catalogError} onClose={() => setCatalogError(null)} />
 
       <Paper withBorder p="md" radius="md">
         <TextInput
@@ -142,7 +155,6 @@ const RolesPage = () => {
           value={search}
           onChange={(e) => {
             setSearch(e.currentTarget.value);
-            setPage(1);
           }}
           mb="md"
         />
@@ -166,70 +178,84 @@ const RolesPage = () => {
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
-                {rolesData.items.map((role) => (
-                  <Table.Tr key={role.id}>
-                    <Table.Td fw={600}>{role.name}</Table.Td>
-                    <Table.Td>
-                      <Text size="sm" c="dimmed">
-                        {role.description}
+                {rolesData.items.length === 0 ? (
+                  <Table.Tr>
+                    <Table.Td colSpan={5}>
+                      <Text ta="center" c="dimmed" py="lg">
+                        No roles matched your search.
                       </Text>
                     </Table.Td>
-                    <Table.Td>
-                      <Badge color={role.is_system ? 'indigo' : 'teal'} variant="light" radius="sm">
-                        {role.is_system ? 'System' : 'Custom'}
-                      </Badge>
-                    </Table.Td>
-                    <Table.Td>
-                      <Badge variant="outline" color="gray">
-                        {(role.permission_ids || []).length} permissions
-                      </Badge>
-                    </Table.Td>
-                    <Table.Td>
-                      <Group gap={4} justify="flex-end" wrap="nowrap">
-                        <Tooltip label="View role details & assigned users">
-                          <ActionIcon
-                            variant="subtle"
-                            aria-label={`View ${role.name}`}
-                            onClick={() => setDetailRoleId(role.id)}
-                          >
-                            <IconEye size={16} />
-                          </ActionIcon>
-                        </Tooltip>
-
-                        <PermissionGuard permission="roles.update">
-                          <Tooltip label="Edit role & permissions">
+                  </Table.Tr>
+                ) : (
+                  rolesData.items.map((role) => (
+                    <Table.Tr key={role.id}>
+                      <Table.Td fw={600}>{role.name}</Table.Td>
+                      <Table.Td>
+                        <Text size="sm" c="dimmed">
+                          {role.description}
+                        </Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Badge
+                          color={role.is_system ? 'indigo' : 'teal'}
+                          variant="light"
+                          radius="sm"
+                        >
+                          {role.is_system ? 'System' : 'Custom'}
+                        </Badge>
+                      </Table.Td>
+                      <Table.Td>
+                        <Badge variant="outline" color="gray">
+                          {(role.permission_ids || []).length} permissions
+                        </Badge>
+                      </Table.Td>
+                      <Table.Td>
+                        <Group gap={4} justify="flex-end" wrap="nowrap">
+                          <Tooltip label="View role details & assigned users">
                             <ActionIcon
                               variant="subtle"
-                              color="indigo"
-                              aria-label={`Edit ${role.name}`}
-                              onClick={() => {
-                                setEditingRole(role);
-                                setFormOpen(true);
-                              }}
+                              aria-label={`View ${role.name}`}
+                              onClick={() => setDetailRoleId(role.id)}
                             >
-                              <IconEdit size={16} />
+                              <IconEye size={16} />
                             </ActionIcon>
                           </Tooltip>
-                        </PermissionGuard>
 
-                        <PermissionGuard permission="roles.delete">
-                          {!role.is_system && (
-                            <Tooltip label="Delete role">
+                          <PermissionGuard permission="roles.update">
+                            <Tooltip label="Edit role & permissions">
                               <ActionIcon
                                 variant="subtle"
-                                color="red"
-                                aria-label={`Delete ${role.name}`}
-                                onClick={() => confirmDelete(role)}
+                                color="indigo"
+                                aria-label={`Edit ${role.name}`}
+                                onClick={() => {
+                                  setEditingRole(role);
+                                  setFormOpen(true);
+                                }}
                               >
-                                <IconTrash size={16} />
+                                <IconEdit size={16} />
                               </ActionIcon>
                             </Tooltip>
-                          )}
-                        </PermissionGuard>
-                      </Group>
-                    </Table.Td>
-                  </Table.Tr>
-                ))}
+                          </PermissionGuard>
+
+                          <PermissionGuard permission="roles.delete">
+                            {!role.is_system && (
+                              <Tooltip label="Delete role">
+                                <ActionIcon
+                                  variant="subtle"
+                                  color="red"
+                                  aria-label={`Delete ${role.name}`}
+                                  onClick={() => confirmDelete(role)}
+                                >
+                                  <IconTrash size={16} />
+                                </ActionIcon>
+                              </Tooltip>
+                            )}
+                          </PermissionGuard>
+                        </Group>
+                      </Table.Td>
+                    </Table.Tr>
+                  ))
+                )}
               </Table.Tbody>
             </Table>
           </Table.ScrollContainer>

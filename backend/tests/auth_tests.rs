@@ -221,6 +221,7 @@ async fn expired_and_invalid_refresh_tokens_are_rejected() {
         family_id: "expired-family".to_string(),
         transport: RefreshTokenTransport::Cookie,
         csrf_token_hash: None,
+        token_version: None,
         expires_at: chrono_to_bson_dt(Utc::now() - Duration::minutes(5)),
         revoked_at: None,
         replaced_by_hash: None,
@@ -1547,7 +1548,7 @@ async fn account_lockout_after_failed_logins_and_production_settings_validation(
         assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
     }
 
-    // Even with the CORRECT password, the locked account is rejected with 429
+    // Even with the CORRECT password, the locked account is rejected with generic 401 (anti-enumeration)
     let locked_login = test::call_service(
         &app,
         test::TestRequest::post()
@@ -1559,7 +1560,58 @@ async fn account_lockout_after_failed_logins_and_production_settings_validation(
             .to_request(),
     )
     .await;
-    assert_eq!(locked_login.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(locked_login.status(), StatusCode::UNAUTHORIZED);
+    let locked_body: Value = test::read_body_json(locked_login).await;
+    assert_eq!(locked_body["error"]["code"], "INVALID_CREDENTIALS");
+
+    // Once lockout expires, a single failed login resets failed_login_attempts to 1 (does not immediately re-lock)
+    {
+        let mut user = state
+            .user_repo
+            .find_by_email("locktarget@test.local")
+            .await
+            .unwrap()
+            .unwrap();
+        user.locked_until = Some(mongodb::bson::DateTime::from_millis(
+            mongodb::bson::DateTime::now().timestamp_millis() - 5_000,
+        ));
+        state.user_repo.update(&user).await.unwrap();
+    }
+    let post_expiry_wrong = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "locktarget@test.local",
+                "password": "WrongPassword999!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(post_expiry_wrong.status(), StatusCode::UNAUTHORIZED);
+    let after_expiry = state
+        .user_repo
+        .find_by_email("locktarget@test.local")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_expiry.failed_login_attempts, 1);
+    assert!(after_expiry.locked_until.is_none());
+
+    // Re-lock and verify Super Admin setting status to active clears temporary lockout
+    for _ in 0..4 {
+        let _ = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({
+                    "email": "locktarget@test.local",
+                    "password": "WrongPassword999!"
+                }))
+                .to_request(),
+        )
+        .await;
+    }
 
     // Super Admin setting status to active clears temporary lockout
     let sa_login = test::call_service(
@@ -1601,4 +1653,294 @@ async fn account_lockout_after_failed_logins_and_production_settings_validation(
     )
     .await;
     assert_eq!(unlocked_login.status(), StatusCode::OK);
+}
+
+#[actix_web::test]
+async fn cookie_login_and_register_reject_disallowed_origin_and_unverified_org_squatting() {
+    let mut state = create_test_app_state().await.unwrap();
+    let mut settings = (*state.settings).clone();
+    settings.app.require_email_verification = true;
+    state.settings = std::sync::Arc::new(settings);
+    let state = auth_backend::app::AppState::from_repositories(
+        state.settings,
+        None,
+        state.jwt_service,
+        state.user_repo,
+        state.role_repo,
+        state.permission_repo,
+        state.refresh_token_repo,
+        state.organisation_repo,
+        state.audit_repo,
+    );
+    let state_data = web::Data::new(state);
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, state_data.clone())),
+    )
+    .await;
+
+    // 1. Disallowed Origin on cookie-mode login is rejected with 403 CSRF_VALIDATION_FAILED
+    let evil_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .insert_header(("Origin", "https://evil.example"))
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(evil_login.status(), StatusCode::FORBIDDEN);
+
+    // 2. Disallowed Origin on cookie-mode register is rejected with 403 CSRF_VALIDATION_FAILED
+    let evil_reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .insert_header(("Origin", "https://evil.example"))
+            .set_json(json!({
+                "first_name": "Evil",
+                "last_name": "Origin",
+                "email": "evil@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(evil_reg.status(), StatusCode::FORBIDDEN);
+
+    // 3. Unverified signup with organisation_name is rejected when require_email_verification=true
+    let org_squat = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Squat",
+                "last_name": "User",
+                "email": "squat@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!",
+                "organisation_name": "Squatted Corp"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(org_squat.status(), StatusCode::BAD_REQUEST);
+    let squat_body: Value = test::read_body_json(org_squat).await;
+    assert_eq!(
+        squat_body["error"]["code"],
+        "ORGANISATION_REQUIRES_VERIFIED_ACCOUNT"
+    );
+}
+
+#[actix_web::test]
+async fn settings_validate_security_rejects_malformed_origins_overlap_and_zero_rate_limits() {
+    let mut s = auth_backend::config::Settings::default();
+    s.app.environment = "production".to_string();
+    s.jwt.private_key_path = "/run/secrets/jwt_private.pem".to_string();
+    s.jwt.public_key_path = "/run/secrets/jwt_public.pem".to_string();
+    s.cookie.secure = true;
+    s.server.frontend_url = "https://iam.example.com".to_string();
+    s.server.allowed_origins = vec!["https://iam.example.com".to_string()];
+
+    // Baseline valid production config passes
+    assert!(s.validate_security().is_ok());
+
+    // Userinfo bypass in local webview origin must be rejected
+    let mut bad_userinfo = s.clone();
+    bad_userinfo.server.allowed_body_token_origins =
+        vec!["http://localhost:80@evil.example".to_string()];
+    assert!(bad_userinfo.validate_security().is_err());
+
+    // Overlapping web and body-token origin must be rejected
+    let mut bad_overlap = s.clone();
+    bad_overlap.server.allowed_body_token_origins = vec!["https://iam.example.com".to_string()];
+    assert!(bad_overlap.validate_security().is_err());
+
+    // Zero rate limit when enabled must be rejected
+    let mut bad_rl = s.clone();
+    bad_rl.rate_limit.enabled = true;
+    bad_rl.rate_limit.auth_requests_per_minute = 0;
+    assert!(bad_rl.validate_security().is_err());
+
+    // Non-https scheme in production FRONTEND_URL must be rejected
+    let mut bad_scheme = s.clone();
+    bad_scheme.server.frontend_url = "ftp://iam.example.com".to_string();
+    assert!(bad_scheme.validate_security().is_err());
+
+    // MongoDB 32-bit TTL overflow bounds must be rejected
+    let mut bad_audit_ttl = s.clone();
+    bad_audit_ttl.app.audit_log_retention_days = 30_000;
+    assert!(bad_audit_ttl.validate_security().is_err());
+
+    let mut bad_revoked_ttl = s.clone();
+    bad_revoked_ttl.jwt.revoked_token_retention_seconds = (i32::MAX as u64) + 1;
+    assert!(bad_revoked_ttl.validate_security().is_err());
+
+    // Invalid cookie domain must be rejected
+    let mut bad_cookie_domain = s.clone();
+    bad_cookie_domain.cookie.domain = "example.com; Path=/".to_string();
+    assert!(bad_cookie_domain.validate_security().is_err());
+
+    // IPv6 loopback WebView HTTP origin is allowed in production, while file:// is rejected
+    let mut ipv6_webview = s.clone();
+    ipv6_webview.server.allowed_body_token_origins = vec!["http://[::1]:1420".to_string()];
+    assert!(ipv6_webview.validate_security().is_ok());
+
+    let mut bad_file_origin = s;
+    bad_file_origin.server.allowed_body_token_origins = vec!["file:///app".to_string()];
+    assert!(bad_file_origin.validate_security().is_err());
+}
+
+#[actix_web::test]
+async fn refresh_token_version_mismatch_logout_reuse_revoked_inactive_and_empty_cookie() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    // 1. Register user via body transport and obtain initial refresh token
+    let reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .insert_header(("X-Auth-Transport", "body"))
+            .set_json(json!({
+                "first_name": "Race",
+                "last_name": "Guard",
+                "email": "raceguard@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let reg_body: Value = test::read_body_json(reg).await;
+    let user_id = ObjectId::parse_str(reg_body["data"]["user"]["id"].as_str().unwrap()).unwrap();
+    let token_v1 = reg_body["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let refresh_v1 = reg_body["data"]["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Rotate once so refresh_v1 is revoked and refresh_v2 is active in the same family
+    let rot = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .set_json(json!({ "refresh_token": refresh_v1 }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rot.status(), StatusCode::OK);
+    let rot_body: Value = test::read_body_json(rot).await;
+    let refresh_v2 = rot_body["data"]["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Replaying the already-rotated refresh_v1 to /auth/logout must trigger reuse remediation
+    //    instead of silently deleting the family, invalidating refresh_v2 and bumping token_version.
+    let logout_replay = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/logout")
+            .set_json(json!({ "refresh_token": refresh_v1 }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(logout_replay.status(), StatusCode::OK);
+
+    let after_replay_refresh = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .set_json(json!({ "refresh_token": refresh_v2 }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(after_replay_refresh.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Re-login, then bump token_version directly (simulating a concurrent logout_all / password change
+    //    before refresh_token deletion completes): refresh must fail with 401 SESSION_REVOKED.
+    let login2 = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .insert_header(("X-Auth-Transport", "body"))
+            .set_json(json!({
+                "email": "raceguard@test.local",
+                "password": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(login2.status(), StatusCode::OK);
+    let login2_body: Value = test::read_body_json(login2).await;
+    let refresh_tv = login2_body["data"]["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    state
+        .user_repo
+        .increment_token_version(user_id, mongodb::bson::DateTime::now())
+        .await
+        .unwrap();
+
+    let stale_tv_refresh = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .set_json(json!({ "refresh_token": refresh_tv }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(stale_tv_refresh.status(), StatusCode::UNAUTHORIZED);
+    let stale_tv_body: Value = test::read_body_json(stale_tv_refresh).await;
+    assert_eq!(stale_tv_body["error"]["code"], "SESSION_REVOKED");
+
+    // 4. Disable the user and present the already-revoked token_v1: must return 401 SESSION_REVOKED,
+    //    not 403 ACCOUNT_INACTIVE (prevents leaking account status to revoked JWT holders).
+    state
+        .user_repo
+        .update_status(
+            user_id,
+            auth_backend::repository::user::dao::user::AccountStatus::Disabled,
+            true,
+            mongodb::bson::DateTime::now(),
+        )
+        .await
+        .unwrap();
+    let revoked_me = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header(("Authorization", format!("Bearer {token_v1}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(revoked_me.status(), StatusCode::UNAUTHORIZED);
+    let revoked_me_body: Value = test::read_body_json(revoked_me).await;
+    assert_eq!(revoked_me_body["error"]["code"], "SESSION_REVOKED");
+
+    // 5. Empty refresh_token cookie must be treated as absent (401 MISSING_REFRESH_TOKEN)
+    let empty_cookie = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .cookie(Cookie::new("refresh_token", ""))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(empty_cookie.status(), StatusCode::UNAUTHORIZED);
+    let empty_cookie_body: Value = test::read_body_json(empty_cookie).await;
+    assert_eq!(empty_cookie_body["error"]["code"], "MISSING_REFRESH_TOKEN");
 }

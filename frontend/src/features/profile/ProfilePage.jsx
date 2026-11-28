@@ -118,8 +118,10 @@ const ProfilePage = () => {
             department: fresh.profile?.department || '',
             bio: fresh.profile?.bio || '',
           };
-          profileForm.setValues(hydratedValues);
-          profileForm.resetDirty(hydratedValues);
+          if (!profileForm.isDirty()) {
+            profileForm.setValues(hydratedValues);
+            profileForm.resetDirty(hydratedValues);
+          }
         }
       } catch (err) {
         if (active) setProfileError(extractApiError(err, 'Failed to load profile'));
@@ -163,8 +165,19 @@ const ProfilePage = () => {
         navigate('/login', { replace: true, state: null });
         return;
       }
+      const savedValues = {
+        first_name: updated.first_name || '',
+        last_name: updated.last_name || '',
+        email: updated.email || '',
+        current_password: '',
+        phone: updated.profile?.phone || '',
+        job_title: updated.profile?.job_title || '',
+        department: updated.profile?.department || '',
+        bio: updated.profile?.bio || '',
+      };
       updateUser(updated);
-      profileForm.setFieldValue('current_password', '');
+      profileForm.setValues(savedValues);
+      profileForm.resetDirty(savedValues);
       notifications.show({
         title: 'Profile updated',
         message: 'Your account details were saved.',

@@ -5,7 +5,7 @@ use crate::{
     common::{
         errors::AppError,
         pagination::PaginatedResponse,
-        responses::{ApiResponse, EmptyData},
+        responses::{ApiResponse, EmptyData, ErrorResponse},
     },
     middleware::AuthenticatedUser,
     web::dto::organisations::{
@@ -155,8 +155,9 @@ pub async fn update_organisation(
     params(("id" = String, Path, description = "Organisation ID")),
     responses(
         (status = 204, description = "Organisation deleted"),
-        (status = 403, description = "Not authorized to delete this organisation"),
-        (status = 404, description = "Organisation not found")
+        (status = 403, description = "Not authorized to delete this organisation", body = ErrorResponse),
+        (status = 404, description = "Organisation not found", body = ErrorResponse),
+        (status = 409, description = "Organisation was modified concurrently", body = ErrorResponse)
     )
 )]
 pub async fn delete_organisation(
@@ -180,10 +181,11 @@ pub async fn delete_organisation(
     request_body = AddOrganisationMemberRequest,
     responses(
         (status = 200, description = "Member added or invited to organisation", body = ApiResponse<OrganisationResponse>),
-        (status = 403, description = "Not authorized or email required for self-service invite"),
-        (status = 404, description = "Organisation or active user not found"),
-        (status = 409, description = "User is already a member, pending invite limit reached, or concurrent modification"),
-        (status = 422, description = "Validation error")
+        (status = 403, description = "Not authorized or email required for self-service invite", body = ErrorResponse),
+        (status = 404, description = "Organisation or active user not found", body = ErrorResponse),
+        (status = 409, description = "User is already a member, member/pending invite limit reached, or concurrent modification", body = ErrorResponse),
+        (status = 422, description = "Validation error", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn add_organisation_member(
@@ -277,8 +279,9 @@ pub async fn remove_organisation_member(
     params(("id" = String, Path, description = "Organisation ID")),
     responses(
         (status = 200, description = "Invitation accepted", body = ApiResponse<UserOrganisationSummary>),
-        (status = 403, description = "No invitation to this organisation"),
-        (status = 409, description = "Invitation is not pending or concurrent modification")
+        (status = 403, description = "No invitation to this organisation", body = ErrorResponse),
+        (status = 404, description = "Organisation not found", body = ErrorResponse),
+        (status = 409, description = "Invitation is not pending or concurrent modification", body = ErrorResponse)
     )
 )]
 pub async fn accept_organisation_invitation(
@@ -304,8 +307,9 @@ pub async fn accept_organisation_invitation(
     params(("id" = String, Path, description = "Organisation ID")),
     responses(
         (status = 200, description = "Left organisation or declined invitation", body = ApiResponse<EmptyData>),
-        (status = 403, description = "Not a member of this organisation"),
-        (status = 409, description = "Cannot leave as last active owner or concurrent modification")
+        (status = 403, description = "Not a member of this organisation", body = ErrorResponse),
+        (status = 404, description = "Organisation not found", body = ErrorResponse),
+        (status = 409, description = "Cannot leave as last active owner or concurrent modification", body = ErrorResponse)
     )
 )]
 pub async fn leave_organisation(

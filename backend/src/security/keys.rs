@@ -30,6 +30,20 @@ impl JwtKeyPair {
 
         match (!priv_path.is_empty(), !pub_path.is_empty()) {
             (true, true) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = fs::metadata(priv_path) {
+                        let mode = meta.permissions().mode();
+                        if mode & 0o077 != 0 {
+                            warn!(
+                                path = %priv_path,
+                                mode = format!("{:o}", mode & 0o777),
+                                "JWT private key file has group/world-accessible permissions; restrict to 0600 or 0400"
+                            );
+                        }
+                    }
+                }
                 let private_pem = Zeroizing::new(fs::read(priv_path).map_err(|e| {
                     AppError::internal(format!(
                         "Failed to read JWT private key at {priv_path}: {e}"

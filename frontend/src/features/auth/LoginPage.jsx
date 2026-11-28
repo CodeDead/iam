@@ -5,44 +5,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import ErrorAlert from '../../components/common/ErrorAlert';
 import { useAuth } from '../../hooks/useAuth';
 import { extractApiError } from '../../utils/errors';
-
-const ROUTE_PERMISSIONS = {
-  '/users': 'users.read',
-  '/roles': 'roles.read',
-  '/permissions': 'permissions.read',
-  '/audit-logs': 'audit_logs.read',
-  '/profile': 'profile.read',
-};
-
-const BLOCKED_REDIRECT_PATHS = new Set(['/login', '/register', '/forbidden', '/unauthorized']);
-
-function resolvePostLoginRedirect(fromLocation, permissions = []) {
-  const fromPath = typeof fromLocation === 'string' ? fromLocation : fromLocation?.pathname;
-  const fromSearch =
-    typeof fromLocation === 'object' && typeof fromLocation?.search === 'string'
-      ? fromLocation.search
-      : '';
-
-  if (
-    typeof fromPath !== 'string' ||
-    !fromPath.startsWith('/') ||
-    fromPath.startsWith('//') ||
-    fromPath.includes('\\') ||
-    BLOCKED_REDIRECT_PATHS.has(fromPath)
-  ) {
-    return '/';
-  }
-
-  const required = Object.entries(ROUTE_PERMISSIONS).find(
-    ([prefix]) => fromPath === prefix || fromPath.startsWith(`${prefix}/`)
-  )?.[1];
-  if (required && !permissions.includes(required)) {
-    return '/';
-  }
-
-  const safeSearch = fromSearch.startsWith('?') && !fromSearch.includes('\\') ? fromSearch : '';
-  return `${fromPath}${safeSearch}`;
-}
+import { resolvePostLoginRedirect } from '../../utils/redirects';
 
 const LoginPage = () => {
   const { login } = useAuth();

@@ -297,13 +297,11 @@ impl RefreshTokenRepository for MongoRefreshTokenRepository {
     }
 
     async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, AppError> {
-        let now = BsonDateTime::now();
+        // Query strictly by `jti` (without `expires_at > now`) so revoked tokens remain blocked
+        // throughout JWT validation leeway until MongoDB's TTL index removes them.
         let found = self
             .revoked_jti_collection
-            .find_one(doc! {
-                "jti": jti,
-                "expires_at": { "$gt": now },
-            })
+            .find_one(doc! { "jti": jti })
             .await?;
         Ok(found.is_some())
     }

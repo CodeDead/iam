@@ -105,9 +105,15 @@ const AuditLogsPage = () => {
 
   const [search, setSearch] = useState('');
   const [debouncedSearch] = useDebouncedValue(search, 300);
+  const [prevDebouncedSearch, setPrevDebouncedSearch] = useState(debouncedSearch);
   const [resourceType, setResourceType] = useState('');
   const [actionFilter, setActionFilter] = useState('');
   const [page, setPage] = useState(1);
+
+  if (prevDebouncedSearch !== debouncedSearch) {
+    setPrevDebouncedSearch(debouncedSearch);
+    setPage(1);
+  }
 
   const [selectedEntry, setSelectedEntry] = useState(null);
 
@@ -128,6 +134,10 @@ const AuditLogsPage = () => {
           action: actionFilter,
         });
         if (active) {
+          if (page > 1 && res.total_pages < page) {
+            setPage(Math.max(1, res.total_pages));
+            return;
+          }
           setData(res);
           setError(null);
         }
@@ -169,7 +179,6 @@ const AuditLogsPage = () => {
             value={search}
             onChange={(e) => {
               setSearch(e.currentTarget.value);
-              setPage(1);
             }}
           />
           <Select

@@ -131,7 +131,7 @@ function getDismissedReuseStorageKey(userId) {
 
 function readDismissedReuseKey(userId) {
   try {
-    return window.localStorage.getItem(getDismissedReuseStorageKey(userId));
+    return window.sessionStorage.getItem(getDismissedReuseStorageKey(userId));
   } catch {
     return null;
   }
@@ -139,7 +139,7 @@ function readDismissedReuseKey(userId) {
 
 function saveDismissedReuseKey(userId, value) {
   try {
-    window.localStorage.setItem(getDismissedReuseStorageKey(userId), value);
+    window.sessionStorage.setItem(getDismissedReuseStorageKey(userId), value);
   } catch {
     // Ignore storage quota or privacy-mode errors.
   }

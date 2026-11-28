@@ -194,7 +194,7 @@ async fn user_crud_authorization_disabled_account_and_privilege_escalation_rules
     .await;
     assert_eq!(disable_resp.status(), StatusCode::OK);
 
-    // Existing token fails immediately
+    // Existing token fails immediately with 401 SESSION_REVOKED (revocation checked before status)
     let me_disabled = test::call_service(
         &app,
         test::TestRequest::get()
@@ -203,7 +203,9 @@ async fn user_crud_authorization_disabled_account_and_privilege_escalation_rules
             .to_request(),
     )
     .await;
-    assert_eq!(me_disabled.status(), StatusCode::FORBIDDEN);
+    assert_eq!(me_disabled.status(), StatusCode::UNAUTHORIZED);
+    let me_disabled_body: Value = test::read_body_json(me_disabled).await;
+    assert_eq!(me_disabled_body["error"]["code"], "SESSION_REVOKED");
 
     // Fresh login fails with 403 ACCOUNT_DISABLED
     let login_disabled = test::call_service(
@@ -399,6 +401,19 @@ async fn user_crud_authorization_disabled_account_and_privilege_escalation_rules
     )
     .await;
     assert_eq!(mod_self_verify.status(), StatusCode::FORBIDDEN);
+
+    // Even when already verified, Moderator CANNOT change their own email via /users/{id}
+    // to bypass current_password confirmation or SELF_EMAIL_VERIFICATION_FORBIDDEN
+    let mod_self_email_bypass = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/users/{mod_user_id}"))
+            .insert_header(("Authorization", format!("Bearer {mod_token}")))
+            .set_json(json!({ "email": "mod1-bypass@test.local", "email_verified": true }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(mod_self_email_bypass.status(), StatusCode::FORBIDDEN);
 
     // Admin changing another user's email resets email_verified and revokes their active access token
     let sa_change_mod_email = test::call_service(

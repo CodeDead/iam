@@ -7,15 +7,16 @@ use uuid::Uuid;
 use crate::{common::errors::AppError, config::settings::JwtSettings, security::keys::JwtKeyPair};
 
 pub const ACCESS_TOKEN_TYPE: &str = "access";
+pub const JWT_LEEWAY_SECONDS: u64 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessTokenClaims {
     pub sub: String,
     pub iss: String,
     pub aud: String,
-    pub exp: usize,
-    pub iat: usize,
-    pub nbf: usize,
+    pub exp: u64,
+    pub iat: u64,
+    pub nbf: u64,
     pub jti: String,
     pub token_type: String,
     pub tv: u64,
@@ -51,9 +52,9 @@ impl JwtService {
         let now = Utc::now();
         let expires_at = now + Duration::seconds(self.access_token_ttl);
 
-        let iat = usize::try_from(now.timestamp())
+        let iat = u64::try_from(now.timestamp())
             .map_err(|_| AppError::internal("Invalid current timestamp"))?;
-        let exp = usize::try_from(expires_at.timestamp())
+        let exp = u64::try_from(expires_at.timestamp())
             .map_err(|_| AppError::internal("Invalid expiration timestamp"))?;
 
         let claims = AccessTokenClaims {
@@ -81,7 +82,7 @@ impl JwtService {
         validation.set_audience(&[self.audience.as_str()]);
         validation.validate_exp = true;
         validation.validate_nbf = true;
-        validation.leeway = 5;
+        validation.leeway = JWT_LEEWAY_SECONDS;
 
         let token_data = decode::<AccessTokenClaims>(token, &self.keys.decoding, &validation)
             .map_err(|err| {

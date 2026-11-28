@@ -5,22 +5,60 @@ use std::{
 };
 
 use actix_web::{
-    Error,
+    Error, HttpMessage,
+    body::MessageBody,
     dev::{Service, ServiceRequest, ServiceResponse, Transform, forward_ready},
     http::header::{HeaderName, HeaderValue},
 };
+use tracing_actix_web::{DefaultRootSpanBuilder, RootSpanBuilder, root_span};
 use uuid::Uuid;
 
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
+
+/// Attaches the validated `X-Request-Id` value (inserted by `RequestIdAndSecurityHeaders`)
+/// onto the root `tracing-actix-web` span so server logs correlate directly with responses.
+pub struct RequestIdRootSpanBuilder;
+
+impl RootSpanBuilder for RequestIdRootSpanBuilder {
+    fn on_request_start(request: &ServiceRequest) -> tracing::Span {
+        let client_request_id = request
+            .extensions()
+            .get::<RequestId>()
+            .map(|id| id.0.clone())
+            .unwrap_or_default();
+        root_span!(request, client_request_id = %client_request_id)
+    }
+
+    fn on_request_end<B: MessageBody>(
+        span: tracing::Span,
+        outcome: &Result<ServiceResponse<B>, Error>,
+    ) {
+        DefaultRootSpanBuilder::on_request_end(span, outcome);
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct RequestIdAndSecurityHeaders {
     enable_hsts: bool,
+    enable_swagger_ui: bool,
 }
 
 impl RequestIdAndSecurityHeaders {
     pub fn with_hsts(enable_hsts: bool) -> Self {
-        Self { enable_hsts }
+        Self {
+            enable_hsts,
+            enable_swagger_ui: false,
+        }
+    }
+
+    pub fn with_config(enable_hsts: bool, enable_swagger_ui: bool) -> Self {
+        Self {
+            enable_hsts,
+            enable_swagger_ui,
+        }
     }
 }
 
@@ -57,7 +95,13 @@ fn apply_security_headers(
         HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
-    if !is_swagger_ui {
+    if is_swagger_ui {
+        // Keep clickjacking protection active even on Swagger UI pages.
+        headers.insert(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static("frame-ancestors 'none'"),
+        );
+    } else {
         headers.insert(
             HeaderName::from_static("content-security-policy"),
             HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
@@ -95,6 +139,7 @@ where
         ready(Ok(RequestIdMiddlewareService {
             service: Rc::new(service),
             enable_hsts: self.enable_hsts,
+            enable_swagger_ui: self.enable_swagger_ui,
         }))
     }
 }
@@ -102,6 +147,7 @@ where
 pub struct RequestIdMiddlewareService<S> {
     service: Rc<S>,
     enable_hsts: bool,
+    enable_swagger_ui: bool,
 }
 
 impl<S, B> Service<ServiceRequest> for RequestIdMiddlewareService<S>
@@ -119,6 +165,7 @@ where
     fn call(&self, req: ServiceRequest) -> Self::Future {
         let service = Rc::clone(&self.service);
         let enable_hsts = self.enable_hsts;
+        let enable_swagger_ui = self.enable_swagger_ui;
         let request_id = req
             .headers()
             .get(REQUEST_ID_HEADER)
@@ -126,7 +173,8 @@ where
             .filter(|v| is_valid_request_id(v))
             .map(ToString::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let is_swagger_ui = req.path().starts_with("/swagger-ui");
+        req.extensions_mut().insert(RequestId(request_id.clone()));
+        let is_swagger_ui = enable_swagger_ui && req.path().starts_with("/swagger-ui");
 
         Box::pin(async move {
             let mut res = service.call(req).await?;

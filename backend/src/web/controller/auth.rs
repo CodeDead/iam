@@ -22,6 +22,7 @@ use crate::{
         validate_csrf_double_submit,
     },
     repository::auth::dao::refresh_token::RefreshTokenTransport,
+    security::jwt::JWT_LEEWAY_SECONDS,
     web::dto::auth::{
         AuthTokenResponse, LoginRequest, MeResponse, RefreshTokenRequest, RegisterRequest,
     },
@@ -44,11 +45,8 @@ impl FromRequest for OptionalRefreshBody {
         Box::pin(async move {
             let mut body = web::BytesMut::new();
             while let Some(chunk) = payload.next().await {
-                let chunk = chunk.map_err(|err| {
-                    AppError::bad_request(
-                        "INVALID_JSON_PAYLOAD",
-                        format!("Failed to read request body: {err}"),
-                    )
+                let chunk = chunk.map_err(|_| {
+                    AppError::bad_request("INVALID_JSON_PAYLOAD", "Failed to read request body")
                 })?;
                 if body.len().saturating_add(chunk.len()) > MAX_REFRESH_BODY_BYTES {
                     return Err(AppError::bad_request(
@@ -81,14 +79,11 @@ impl FromRequest for OptionalRefreshBody {
             let mut inner_payload = Payload::from(bytes);
             let parsed = web::Json::<RefreshTokenRequest>::from_request(&req, &mut inner_payload)
                 .await
-                .map_err(|err| {
-                    let msg = err.to_string();
-                    let message = if msg.starts_with("Invalid JSON payload:") {
-                        msg
-                    } else {
-                        format!("Invalid JSON payload: {msg}")
-                    };
-                    AppError::bad_request("INVALID_JSON_PAYLOAD", message)
+                .map_err(|_| {
+                    AppError::bad_request(
+                        "INVALID_JSON_PAYLOAD",
+                        "Invalid or malformed JSON request body",
+                    )
                 })?
                 .into_inner();
 
@@ -131,6 +126,8 @@ pub async fn register(
     let transport = parse_requested_transport(&req)?.unwrap_or(RefreshTokenTransport::Cookie);
     if transport == RefreshTokenTransport::Body {
         enforce_body_transport_policy(&req, &state.settings, true)?;
+    } else {
+        validate_cookie_origin_if_present(&req, &state.settings)?;
     }
 
     let (user_agent, ip) = extract_client_meta(&req, &state.proxy_trust);
@@ -183,6 +180,8 @@ pub async fn login(
     let transport = parse_requested_transport(&req)?.unwrap_or(RefreshTokenTransport::Cookie);
     if transport == RefreshTokenTransport::Body {
         enforce_body_transport_policy(&req, &state.settings, true)?;
+    } else {
+        validate_cookie_origin_if_present(&req, &state.settings)?;
     }
 
     let (user_agent, ip) = extract_client_meta(&req, &state.proxy_trust);
@@ -236,7 +235,8 @@ pub async fn refresh(
 ) -> Result<HttpResponse, AppError> {
     let cookie_token = req
         .cookie(&state.settings.cookie.refresh_cookie_name)
-        .map(|c| c.value().to_string());
+        .map(|c| c.value().to_string())
+        .filter(|v| !v.trim().is_empty());
     let body_token = body.0;
     let header_transport = parse_requested_transport(&req)?;
 
@@ -338,7 +338,8 @@ pub async fn logout(
 ) -> Result<HttpResponse, AppError> {
     let cookie_token = req
         .cookie(&state.settings.cookie.refresh_cookie_name)
-        .map(|c| c.value().to_string());
+        .map(|c| c.value().to_string())
+        .filter(|v| !v.trim().is_empty());
     let body_token = body.0;
     let header_transport = parse_requested_transport(&req)?;
 
@@ -591,7 +592,12 @@ fn extract_valid_access_token_jti(
     }
     let claims = state.jwt_service.verify_access_token(token).ok()?;
     let exp_secs = i64::try_from(claims.exp).ok()?;
-    let expires_at = BsonDateTime::from_millis(exp_secs.saturating_mul(1_000));
+    // Keep the JTI denylist entry past JWT validation leeway (+ safety margin) so a logged-out
+    // token cannot be accepted during the [exp, exp + leeway] window.
+    let denylist_until_secs = exp_secs
+        .saturating_add(JWT_LEEWAY_SECONDS as i64)
+        .saturating_add(5);
+    let expires_at = BsonDateTime::from_millis(denylist_until_secs.saturating_mul(1_000));
     Some((claims.jti, expires_at))
 }
 
@@ -709,25 +715,28 @@ pub(crate) fn clear_auth_cookies(
     settings: &CookieSettings,
 ) {
     let same_site = parse_same_site(&settings.same_site);
-    let mut refresh_cookie = Cookie::build(settings.refresh_cookie_name.clone(), "")
+    let mut refresh_cookie_builder = Cookie::build(settings.refresh_cookie_name.clone(), "")
         .http_only(true)
         .secure(settings.secure)
         .same_site(same_site)
-        .path("/api/v1/auth")
-        .max_age(CookieDuration::ZERO);
+        .path("/api/v1/auth");
 
-    let mut csrf_cookie = Cookie::build(settings.csrf_cookie_name.clone(), "")
+    let mut csrf_cookie_builder = Cookie::build(settings.csrf_cookie_name.clone(), "")
         .http_only(false)
         .secure(settings.secure)
         .same_site(same_site)
-        .path("/")
-        .max_age(CookieDuration::ZERO);
+        .path("/");
 
     if !settings.domain.trim().is_empty() {
-        refresh_cookie = refresh_cookie.domain(settings.domain.clone());
-        csrf_cookie = csrf_cookie.domain(settings.domain.clone());
+        refresh_cookie_builder = refresh_cookie_builder.domain(settings.domain.clone());
+        csrf_cookie_builder = csrf_cookie_builder.domain(settings.domain.clone());
     }
 
-    response.cookie(refresh_cookie.finish());
-    response.cookie(csrf_cookie.finish());
+    let mut refresh_cookie = refresh_cookie_builder.finish();
+    refresh_cookie.make_removal();
+    let mut csrf_cookie = csrf_cookie_builder.finish();
+    csrf_cookie.make_removal();
+
+    response.cookie(refresh_cookie);
+    response.cookie(csrf_cookie);
 }

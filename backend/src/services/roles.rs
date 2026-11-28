@@ -9,7 +9,7 @@ use crate::{
         pagination::{PaginatedResponse, PaginationParams},
         validation::{parse_object_id, validate_dto},
     },
-    database::seed::{ROLE_SUPER_ADMIN, ROLE_USER},
+    database::seed::{ROLE_ADMIN, ROLE_MODERATOR, ROLE_SUPER_ADMIN, ROLE_USER},
     middleware::{AuthenticatedUser, PermissionCache},
     repository::{
         permission::{dao::permission::Permission, permission_repository::PermissionRepository},
@@ -125,7 +125,9 @@ impl RoleService {
         validate_dto(&req)?;
 
         let name = req.name.trim().to_string();
-        if self.role_repo.find_by_name(&name).await?.is_some() {
+        if is_reserved_system_role_name(&name)
+            || self.role_repo.find_by_name(&name).await?.is_some()
+        {
             return Err(AppError::conflict(
                 "ROLE_ALREADY_EXISTS",
                 format!("A role named '{name}' already exists"),
@@ -192,6 +194,12 @@ impl RoleService {
                 "Only a Super Administrator can modify the Super Administrator role",
             ));
         }
+        if role.is_system && !actor.is_super_admin {
+            return Err(AppError::forbidden(
+                "SYSTEM_ROLE_PROTECTED",
+                "Only a Super Administrator can modify protected system roles",
+            ));
+        }
         self.ensure_actor_can_manage_existing_role(actor, &role)
             .await?;
 
@@ -205,7 +213,9 @@ impl RoleService {
                         "Protected system roles cannot be renamed",
                     ));
                 }
-                if self.role_repo.find_by_name(&trimmed).await?.is_some() {
+                if is_reserved_system_role_name(&trimmed)
+                    || self.role_repo.find_by_name(&trimmed).await?.is_some()
+                {
                     return Err(AppError::conflict(
                         "ROLE_ALREADY_EXISTS",
                         format!("A role named '{trimmed}' already exists"),
@@ -261,7 +271,18 @@ impl RoleService {
         self.ensure_actor_can_manage_existing_role(actor, &role)
             .await?;
 
-        let fallback_role_id = self.role_repo.find_by_name(ROLE_USER).await?.map(|r| r.id);
+        let fallback_role = self.role_repo.find_by_name(ROLE_USER).await?;
+        if !actor.is_super_admin
+            && let Some(ref fallback) = fallback_role
+            && self.user_repo.count_users_with_only_role(role_id).await? > 0
+        {
+            let fallback_perms = self
+                .permission_repo
+                .find_by_ids(&fallback.permissions)
+                .await?;
+            self.ensure_actor_holds_permissions(actor, &fallback_perms)?;
+        }
+        let fallback_role_id = fallback_role.map(|r| r.id);
 
         let deleted = self.role_repo.delete(role_id).await?;
         if !deleted {
@@ -342,6 +363,11 @@ impl RoleService {
             }
         }
 
+        let previous_perms = self.permission_repo.find_by_ids(&role.permissions).await?;
+        let mut previous_perm_names: Vec<String> =
+            previous_perms.into_iter().map(|p| p.name).collect();
+        previous_perm_names.sort();
+
         let next_perm_ids: Vec<ObjectId> = permissions.iter().map(|p| p.id).collect();
         let updated = self
             .role_repo
@@ -370,6 +396,7 @@ impl RoleService {
                 )
                 .with_resource(updated.id.to_hex(), updated.name.clone())
                 .with_details(json!({
+                    "previous_permissions": previous_perm_names,
                     "permissions": perm_names,
                 })),
             )
@@ -505,4 +532,11 @@ impl RoleService {
 
         Ok(())
     }
+}
+
+fn is_reserved_system_role_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(ROLE_SUPER_ADMIN)
+        || name.eq_ignore_ascii_case(ROLE_ADMIN)
+        || name.eq_ignore_ascii_case(ROLE_MODERATOR)
+        || name.eq_ignore_ascii_case(ROLE_USER)
 }

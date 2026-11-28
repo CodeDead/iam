@@ -1,7 +1,10 @@
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
 use crate::common::errors::AppError;
@@ -11,16 +14,16 @@ pub const DEFAULT_ARGON2_CONCURRENCY_LIMIT: usize = 8;
 const ARGON2_PERMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
-static ARGON2_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+static ARGON2_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-fn argon2_semaphore() -> &'static Semaphore {
-    ARGON2_SEMAPHORE.get_or_init(|| Semaphore::new(DEFAULT_ARGON2_CONCURRENCY_LIMIT))
+fn argon2_semaphore() -> &'static Arc<Semaphore> {
+    ARGON2_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(DEFAULT_ARGON2_CONCURRENCY_LIMIT)))
 }
 
 /// Configures the maximum concurrent Argon2id operations before first use at startup.
 pub fn init_argon2_concurrency(max_concurrency: usize) {
     let bounded = max_concurrency.clamp(1, 64);
-    let _ = ARGON2_SEMAPHORE.set(Semaphore::new(bounded));
+    let _ = ARGON2_SEMAPHORE.set(Arc::new(Semaphore::new(bounded)));
 }
 
 fn build_argon2() -> Result<Argon2<'static>, AppError> {
@@ -48,16 +51,19 @@ pub fn prewarm_dummy_password_hash() {
     let _ = dummy_password_hash();
 }
 
-async fn acquire_argon2_permit() -> Result<tokio::sync::SemaphorePermit<'static>, AppError> {
-    tokio::time::timeout(ARGON2_PERMIT_TIMEOUT, argon2_semaphore().acquire())
-        .await
-        .map_err(|_| {
-            AppError::service_unavailable(
-                "AUTH_OVERLOADED",
-                "Authentication service is temporarily busy; please retry shortly",
-            )
-        })?
-        .map_err(|e| AppError::internal(format!("Argon2 semaphore closed: {e}")))
+async fn acquire_argon2_permit() -> Result<OwnedSemaphorePermit, AppError> {
+    tokio::time::timeout(
+        ARGON2_PERMIT_TIMEOUT,
+        Arc::clone(argon2_semaphore()).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        AppError::service_unavailable(
+            "AUTH_OVERLOADED",
+            "Authentication service is temporarily busy; please retry shortly",
+        )
+    })?
+    .map_err(|e| AppError::internal(format!("Argon2 semaphore closed: {e}")))
 }
 
 pub fn hash_password_sync(password: &str) -> Result<String, AppError> {
@@ -79,18 +85,26 @@ pub fn verify_password_sync(password: &str, password_hash: &str) -> Result<bool,
 
 pub async fn hash_password(password: String) -> Result<String, AppError> {
     let password = Zeroizing::new(password);
-    let _permit = acquire_argon2_permit().await?;
-    tokio::task::spawn_blocking(move || hash_password_sync(&password))
-        .await
-        .map_err(|e| AppError::internal(format!("Password hashing task failed: {e}")))?
+    let permit = acquire_argon2_permit().await?;
+    tokio::task::spawn_blocking(move || {
+        // Hold the owned permit inside the blocking task so client disconnect / future cancellation
+        // cannot release concurrency slots while Argon2id is still executing.
+        let _permit = permit;
+        hash_password_sync(&password)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Password hashing task failed: {e}")))?
 }
 
 pub async fn verify_password(password: String, password_hash: String) -> Result<bool, AppError> {
     let password = Zeroizing::new(password);
-    let _permit = acquire_argon2_permit().await?;
-    tokio::task::spawn_blocking(move || verify_password_sync(&password, &password_hash))
-        .await
-        .map_err(|e| AppError::internal(format!("Password verification task failed: {e}")))?
+    let permit = acquire_argon2_permit().await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_password_sync(&password, &password_hash)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Password verification task failed: {e}")))?
 }
 
 /// Performs an Argon2id verification against a dummy hash so unknown-account logins
@@ -98,8 +112,9 @@ pub async fn verify_password(password: String, password_hash: String) -> Result<
 /// known-account password mismatches.
 pub async fn verify_dummy_password(password: String) -> Result<(), AppError> {
     let password = Zeroizing::new(password);
-    let _permit = acquire_argon2_permit().await?;
+    let permit = acquire_argon2_permit().await?;
     let _ = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         if let Ok(dummy) = dummy_password_hash() {
             let _ = verify_password_sync(&password, dummy);
         }

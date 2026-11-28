@@ -147,7 +147,7 @@ impl DashboardService {
                 sort_by: "name".to_string(),
                 sort_order: Some(SortOrder::Asc),
             };
-            let (total, system, (role_docs, _), role_user_counts) = tokio::try_join!(
+            let (total, system, (mut role_docs, _), role_user_counts) = tokio::try_join!(
                 self.role_repo.count_all(),
                 self.role_repo.count_by_system(true),
                 self.role_repo.find_all(&role_filter),
@@ -159,6 +159,26 @@ impl DashboardService {
                     }
                 },
             )?;
+            // Ensure heavily assigned roles beyond alphabetical index 200 are still included.
+            if let Some(ref counts) = role_user_counts {
+                let loaded_ids: std::collections::HashSet<_> =
+                    role_docs.iter().map(|r| r.id).collect();
+                let mut top_missing: Vec<(_, u64)> = counts
+                    .iter()
+                    .filter(|(id, _)| !loaded_ids.contains(id))
+                    .map(|(&id, &cnt)| (id, cnt))
+                    .collect();
+                top_missing.sort_by_key(|a| std::cmp::Reverse(a.1));
+                let missing_ids: Vec<_> = top_missing
+                    .into_iter()
+                    .take(MAX_DASHBOARD_ROLES as usize)
+                    .map(|(id, _)| id)
+                    .collect();
+                if !missing_ids.is_empty() {
+                    let extra_roles = self.role_repo.find_by_ids(&missing_ids).await?;
+                    role_docs.extend(extra_roles);
+                }
+            }
             let custom = total.saturating_sub(system);
 
             let mut distribution: Vec<RoleDistributionItem> = role_docs

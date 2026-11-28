@@ -13,8 +13,13 @@ services:
   backend:
     image: ${BACKEND_IMAGE}
     read_only: true
-    tmpfs:
-      - /tmp
+    volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 16777216
+    cap_drop:
+      - ALL
     networks:
       - proxy
     secrets:
@@ -109,19 +114,33 @@ services:
       labels:
         - traefik.enable=true
         - traefik.docker.network=${PROXY_NETWORK:-proxy}
-        - traefik.http.routers.codedead-api.rule=Host(`${APP_DOMAIN}`) && PathPrefix(`/api`)
+        - traefik.http.routers.codedead-api.rule=Host(`${APP_DOMAIN}`) && (PathPrefix(`/api/`) || Path(`/api`))
         - traefik.http.routers.codedead-api.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
         - traefik.http.routers.codedead-api.tls.certresolver=${TRAEFIK_CERT_RESOLVER:-letsencrypt}
         - traefik.http.routers.codedead-api.priority=100
+        - traefik.http.routers.codedead-api.middlewares=codedead-api-hsts
+        - traefik.http.middlewares.codedead-api-hsts.headers.stsSeconds=31536000
+        - traefik.http.middlewares.codedead-api-hsts.headers.stsIncludeSubdomains=true
         - traefik.http.services.codedead-api.loadbalancer.server.port=8080
 
   frontend:
     image: ${FRONTEND_IMAGE}
     read_only: true
-    tmpfs:
-      - /tmp
-      - /var/cache/nginx
-      - /var/run
+    volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 16777216
+      - type: tmpfs
+        target: /var/cache/nginx
+        tmpfs:
+          size: 33554432
+      - type: tmpfs
+        target: /var/run
+        tmpfs:
+          size: 4194304
+    cap_drop:
+      - ALL
     networks:
       - proxy
     healthcheck:
@@ -152,9 +171,9 @@ services:
         - traefik.http.routers.codedead-ui.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
         - traefik.http.routers.codedead-ui.tls.certresolver=${TRAEFIK_CERT_RESOLVER:-letsencrypt}
         - traefik.http.routers.codedead-ui.priority=10
-        - traefik.http.routers.codedead-ui.middlewares=codedead-hsts
-        - traefik.http.middlewares.codedead-hsts.headers.stsSeconds=31536000
-        - traefik.http.middlewares.codedead-hsts.headers.stsIncludeSubdomains=true
+        - traefik.http.routers.codedead-ui.middlewares=codedead-ui-hsts
+        - traefik.http.middlewares.codedead-ui-hsts.headers.stsSeconds=31536000
+        - traefik.http.middlewares.codedead-ui-hsts.headers.stsIncludeSubdomains=true
         - traefik.http.services.codedead-ui.loadbalancer.server.port=8080
 
 secrets:

@@ -153,15 +153,15 @@ impl PermissionCache {
     }
 
     pub async fn invalidate_user(&self, user_id: ObjectId) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.entries.write().await;
         guard.remove(&user_id);
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     pub async fn invalidate_all(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.entries.write().await;
         guard.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 

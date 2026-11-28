@@ -60,12 +60,19 @@ const UsersPage = () => {
   const [roles, setRoles] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [catalogError, setCatalogError] = useState(null);
   const [reloadTick, setReloadTick] = useState(0);
 
   const [search, setSearch] = useState('');
   const [debouncedSearch] = useDebouncedValue(search, 300);
+  const [prevDebouncedSearch, setPrevDebouncedSearch] = useState(debouncedSearch);
   const [statusFilter, setStatusFilter] = useState('');
   const [page, setPage] = useState(1);
+
+  if (prevDebouncedSearch !== debouncedSearch) {
+    setPrevDebouncedSearch(debouncedSearch);
+    setPage(1);
+  }
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingUser, setEditingUser] = useState(null);
@@ -109,10 +116,13 @@ const UsersPage = () => {
     let active = true;
     fetchAllPages((catalogPage) => roleService.list({ page: catalogPage, page_size: 100 }))
       .then((items) => {
-        if (active) setRoles(items);
+        if (active) {
+          setRoles(items);
+          setCatalogError(null);
+        }
       })
       .catch((err) => {
-        if (active) setError(extractApiError(err, 'Failed to load roles catalog'));
+        if (active) setCatalogError(extractApiError(err, 'Failed to load roles catalog'));
       });
     return () => {
       active = false;
@@ -205,6 +215,7 @@ const UsersPage = () => {
       />
 
       <ErrorAlert error={error} onClose={() => setError(null)} />
+      <ErrorAlert error={catalogError} onClose={() => setCatalogError(null)} />
 
       <Paper withBorder p="md" radius="md">
         <Group mb="md" grow>
@@ -214,7 +225,6 @@ const UsersPage = () => {
             value={search}
             onChange={(e) => {
               setSearch(e.currentTarget.value);
-              setPage(1);
             }}
           />
           <Select
@@ -320,6 +330,7 @@ const UsersPage = () => {
                                 )}
 
                                 {hasPermission('users.assign_roles') &&
+                                  hasPermission('roles.read') &&
                                   (!isSelf || hasPermission('users.manage_self_roles')) && (
                                     <Menu.Item
                                       leftSection={<IconShield size={15} />}

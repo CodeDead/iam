@@ -53,7 +53,7 @@ async fn mongodb_repositories_indexes_and_seeding() {
     assert_eq!(batch_users.len(), 1);
     let logged_in = state
         .user_repo
-        .record_login(sa.id, BsonDateTime::now())
+        .record_login(sa.id, sa.token_version, BsonDateTime::now())
         .await
         .unwrap();
     assert!(logged_in.is_some());
@@ -137,6 +137,7 @@ async fn mongodb_repositories_indexes_and_seeding() {
         family_id: "fam_mongo".to_string(),
         transport: RefreshTokenTransport::Body,
         csrf_token_hash: None,
+        token_version: Some(sa.token_version),
         expires_at: BsonDateTime::from_millis(now.timestamp_millis() + 60_000),
         revoked_at: None,
         replaced_by_hash: None,

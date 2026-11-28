@@ -245,3 +245,158 @@ async fn profile_email_change_requires_password_revokes_sessions_and_rejects_con
     .await;
     assert_eq!(me_after.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[actix_web::test]
+async fn last_super_admin_cannot_self_lockout_via_email_change_when_verification_required() {
+    let mut base = create_test_app_state().await.unwrap();
+    let mut settings = (*base.settings).clone();
+    settings.app.require_email_verification = true;
+    base.settings = std::sync::Arc::new(settings);
+    let state = auth_backend::app::AppState::from_repositories(
+        base.settings,
+        None,
+        base.jwt_service,
+        base.user_repo,
+        base.role_repo,
+        base.permission_repo,
+        base.refresh_token_repo,
+        base.organisation_repo,
+        base.audit_repo,
+    );
+    let state_data = web::Data::new(state);
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, state_data.clone())),
+    )
+    .await;
+
+    let login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let sa_token = test::read_body_json::<Value, _>(login).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let change_email = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "email": "new-superadmin@test.local",
+                "current_password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(change_email.status(), StatusCode::CONFLICT);
+    let err_body: Value = test::read_body_json(change_email).await;
+    assert_eq!(err_body["error"]["code"], "LAST_SUPER_ADMIN_PROTECTED");
+}
+
+#[actix_web::test]
+async fn partial_profile_update_preserves_omitted_fields_and_clears_explicit_nulls() {
+    let state = create_test_app_state().await.unwrap();
+    let state_data = web::Data::new(state);
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, state_data.clone())),
+    )
+    .await;
+
+    let reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Partial",
+                "last_name": "Profile",
+                "email": "partial-profile@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let token = test::read_body_json::<Value, _>(reg).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Populate all four profile fields
+    let initial = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(json!({
+                "profile": {
+                    "phone": "+1-555-0100",
+                    "job_title": "Security Engineer",
+                    "department": "Platform",
+                    "bio": "Initial bio"
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(initial.status(), StatusCode::OK);
+
+    // Partial update specifying only bio must preserve phone, job_title, and department
+    let partial = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(json!({
+                "profile": {
+                    "bio": "Updated bio only"
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(partial.status(), StatusCode::OK);
+    let partial_body: Value = test::read_body_json(partial).await;
+    assert_eq!(partial_body["data"]["profile"]["phone"], "+1-555-0100");
+    assert_eq!(
+        partial_body["data"]["profile"]["job_title"],
+        "Security Engineer"
+    );
+    assert_eq!(partial_body["data"]["profile"]["department"], "Platform");
+    assert_eq!(partial_body["data"]["profile"]["bio"], "Updated bio only");
+
+    // Explicit null or whitespace-only string clears only those specified fields
+    let clear_some = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(json!({
+                "profile": {
+                    "phone": null,
+                    "department": "   "
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(clear_some.status(), StatusCode::OK);
+    let clear_body: Value = test::read_body_json(clear_some).await;
+    assert!(clear_body["data"]["profile"]["phone"].is_null());
+    assert!(clear_body["data"]["profile"]["department"].is_null());
+    assert_eq!(
+        clear_body["data"]["profile"]["job_title"],
+        "Security Engineer"
+    );
+    assert_eq!(clear_body["data"]["profile"]["bio"], "Updated bio only");
+}

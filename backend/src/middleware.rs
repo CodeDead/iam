@@ -10,4 +10,4 @@ pub use authorization::{
 };
 pub use csrf::{CSRF_HEADER_NAME, validate_csrf_double_submit};
 pub use rate_limit::{ProxyTrustConfig, RateLimitMiddleware, extract_client_ip};
-pub use request_id::RequestIdAndSecurityHeaders;
+pub use request_id::{RequestIdAndSecurityHeaders, RequestIdRootSpanBuilder};

@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use mongodb::{
@@ -6,6 +9,7 @@ use mongodb::{
     bson::{DateTime as BsonDateTime, Document, doc},
     options::{ClientOptions, Collation, CollationStrength, IndexOptions},
 };
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
 use crate::{
@@ -23,11 +27,14 @@ use crate::{
     },
 };
 
+const READINESS_PING_CACHE_TTL: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct MongoDb {
     pub client: Client,
     pub database: Database,
     pub supports_transactions: bool,
+    last_ping: Arc<AsyncMutex<Option<(Instant, bool)>>>,
 }
 
 impl MongoDb {
@@ -64,6 +71,7 @@ impl MongoDb {
             client,
             database,
             supports_transactions,
+            last_ping: Arc::new(AsyncMutex::new(Some((Instant::now(), true)))),
         };
         mongo
             .ensure_indexes(audit_log_retention_days, revoked_token_retention_seconds)
@@ -74,6 +82,30 @@ impl MongoDb {
     pub async fn ping(&self) -> Result<(), AppError> {
         self.database.run_command(doc! { "ping": 1 }).await?;
         Ok(())
+    }
+
+    /// Cached readiness ping (1s TTL) serialized under an async mutex so concurrent
+    /// `/health/ready` requests cannot stampede MongoDB during outages.
+    pub async fn ping_cached(&self) -> Result<(), AppError> {
+        let mut guard = self.last_ping.lock().await;
+        let now = Instant::now();
+        if let Some((checked_at, ok)) = *guard
+            && now.duration_since(checked_at) < READINESS_PING_CACHE_TTL
+        {
+            return if ok {
+                Ok(())
+            } else {
+                Err(AppError::service_unavailable(
+                    "DATABASE_UNAVAILABLE",
+                    "Database readiness check failed",
+                ))
+            };
+        }
+
+        let res = self.ping().await;
+        let ok = res.is_ok();
+        *guard = Some((Instant::now(), ok));
+        res
     }
 
     pub async fn ensure_indexes(
@@ -107,6 +139,14 @@ impl MongoDb {
                     .options(
                         IndexOptions::builder()
                             .name("roles_idx".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "roles": 1, "status": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("roles_status_idx".to_string())
                             .build(),
                     )
                     .build(),
@@ -331,6 +371,14 @@ impl MongoDb {
                             .build(),
                     )
                     .build(),
+                IndexModel::builder()
+                    .keys(doc! { "updated_at": -1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("org_updated_at_desc".to_string())
+                            .build(),
+                    )
+                    .build(),
             ])
             .await?;
 
@@ -343,6 +391,22 @@ impl MongoDb {
                     .options(
                         IndexOptions::builder()
                             .name("audit_created_at_desc".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "created_at": -1, "_id": -1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("audit_created_at_id_desc".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "actor_email": 1, "created_at": -1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("audit_actor_email_created_at".to_string())
                             .build(),
                     )
                     .build(),
