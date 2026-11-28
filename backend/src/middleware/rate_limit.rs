@@ -397,7 +397,7 @@ fn normalize_rate_limit_ip(ip: IpAddr) -> String {
 }
 
 fn extract_client_ip_addr(req: &HttpRequest, proxy_trust: &ProxyTrustConfig) -> Option<IpAddr> {
-    let peer_ip = req.peer_addr().map(|addr| addr.ip());
+    let peer_ip = req.peer_addr().map(|addr| normalize_mapped_v4(addr.ip()));
 
     if !proxy_trust.trust_proxy_headers {
         return peer_ip;

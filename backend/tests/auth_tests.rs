@@ -1944,3 +1944,237 @@ async fn refresh_token_version_mismatch_logout_reuse_revoked_inactive_and_empty_
     let empty_cookie_body: Value = test::read_body_json(empty_cookie).await;
     assert_eq!(empty_cookie_body["error"]["code"], "MISSING_REFRESH_TOKEN");
 }
+
+#[actix_web::test]
+async fn old_device_refresh_after_password_change_does_not_trigger_false_reuse_and_logout_revokes_session_family()
+ {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    // 1. Register user and establish two independent body sessions (Device A and Device B)
+    let reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .insert_header(("X-Auth-Transport", "body"))
+            .set_json(json!({
+                "first_name": "Multi",
+                "last_name": "Device",
+                "email": "multidevice@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let reg_body: Value = test::read_body_json(reg).await;
+    let access_a = reg_body["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let login_b = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .insert_header(("X-Auth-Transport", "body"))
+            .set_json(json!({
+                "email": "multidevice@test.local",
+                "password": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(login_b.status(), StatusCode::OK);
+    let body_b: Value = test::read_body_json(login_b).await;
+    let refresh_b = body_b["data"]["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Device A changes password -> bumps token_version and revokes all prior refresh tokens
+    let pw_change = test::call_service(
+        &app,
+        test::TestRequest::patch()
+            .uri("/api/v1/profile/password")
+            .insert_header(("Authorization", format!("Bearer {access_a}")))
+            .set_json(json!({
+                "current_password": "StrongPassword123!",
+                "new_password": "NewStrongPassword456!",
+                "new_password_confirmation": "NewStrongPassword456!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(pw_change.status(), StatusCode::OK);
+
+    // 3. User signs back in on Device C (fresh session at new token_version)
+    let login_c = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .insert_header(("X-Auth-Transport", "body"))
+            .set_json(json!({
+                "email": "multidevice@test.local",
+                "password": "NewStrongPassword456!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(login_c.status(), StatusCode::OK);
+    let body_c: Value = test::read_body_json(login_c).await;
+    let access_c1 = body_c["data"]["access_token"].as_str().unwrap().to_string();
+    let refresh_c1 = body_c["data"]["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4. Device B wakes up and tries to refresh its old revoked token -> must return SESSION_REVOKED
+    //    (NOT REFRESH_TOKEN_REUSED) and MUST NOT invalidate Device C's new session or emit reuse alerts!
+    let stale_b_refresh = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .set_json(json!({ "refresh_token": refresh_b }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(stale_b_refresh.status(), StatusCode::UNAUTHORIZED);
+    let stale_b_body: Value = test::read_body_json(stale_b_refresh).await;
+    assert_eq!(stale_b_body["error"]["code"], "SESSION_REVOKED");
+
+    let me_c_still_valid = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header(("Authorization", format!("Bearer {access_c1}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(me_c_still_valid.status(), StatusCode::OK);
+
+    let (_, reuse_alert_count) = state
+        .audit_repo
+        .find_all(
+            &auth_backend::repository::audit::audit_log_repository::AuditLogFilter {
+                action: Some("auth.refresh_token_reused".to_string()),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reuse_alert_count, 0);
+
+    // 5. Device C rotates once (obtaining access_c2 + refresh_c2) while Device D signs in separately.
+    let rot_c = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .set_json(json!({ "refresh_token": refresh_c1 }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rot_c.status(), StatusCode::OK);
+    let rot_c_body: Value = test::read_body_json(rot_c).await;
+    let access_c2 = rot_c_body["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let refresh_c2 = rot_c_body["data"]["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let login_d = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .insert_header(("X-Auth-Transport", "body"))
+            .set_json(json!({
+                "email": "multidevice@test.local",
+                "password": "NewStrongPassword456!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(login_d.status(), StatusCode::OK);
+    let access_d = test::read_body_json::<Value, _>(login_d).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 6. Logout Device C WITHOUT an Authorization header -> BOTH access_c1 (pre-rotation) and
+    //    access_c2 (post-rotation) must be immediately rejected via `sid` family revocation,
+    //    while Device D stays authenticated.
+    let logout_c_no_bearer = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/logout")
+            .set_json(json!({ "refresh_token": refresh_c2 }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(logout_c_no_bearer.status(), StatusCode::OK);
+
+    for dead_token in [&access_c1, &access_c2] {
+        let me_dead = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/auth/me")
+                .insert_header(("Authorization", format!("Bearer {dead_token}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(me_dead.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let me_d_alive = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header(("Authorization", format!("Bearer {access_d}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(me_d_alive.status(), StatusCode::OK);
+}
+
+#[actix_web::test]
+async fn settings_origin_and_cookie_domain_edge_cases() {
+    let mut base = auth_backend::config::Settings::default();
+    base.app.environment = "production".to_string();
+    base.jwt.private_key_path = "/run/secrets/jwt_private.pem".to_string();
+    base.jwt.public_key_path = "/run/secrets/jwt_public.pem".to_string();
+    base.cookie.secure = true;
+    base.server.frontend_url = "Https://iam.example.com".to_string();
+    base.server.allowed_origins = vec!["Https://iam.example.com".to_string()];
+    assert!(base.validate_security().is_ok());
+
+    // Multi-byte UTF-8 prefix must not panic and must be rejected
+    let mut utf8_origin = base.clone();
+    utf8_origin.server.frontend_url = "éééé://iam.example.com".to_string();
+    assert!(utf8_origin.validate_security().is_err());
+
+    // Control characters and invalid hostname characters must be rejected
+    let mut ctrl_origin = base.clone();
+    ctrl_origin.server.allowed_origins = vec!["https://iam\x07.example.com".to_string()];
+    assert!(ctrl_origin.validate_security().is_err());
+
+    let mut bad_host_origin = base.clone();
+    bad_host_origin.server.allowed_origins = vec!["https://bad!host.example".to_string()];
+    assert!(bad_host_origin.validate_security().is_err());
+
+    // Cookie domain with leading or trailing hyphen label must be rejected
+    let mut bad_hyphen_domain = base.clone();
+    bad_hyphen_domain.cookie.domain = "-bad.example.com".to_string();
+    assert!(bad_hyphen_domain.validate_security().is_err());
+
+    let mut trailing_hyphen_domain = base;
+    trailing_hyphen_domain.cookie.domain = "bad-.example.com".to_string();
+    assert!(trailing_hyphen_domain.validate_security().is_err());
+}

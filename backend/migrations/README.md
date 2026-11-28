@@ -48,7 +48,7 @@ BSON Data Access Objects (DAOs) and repository implementations live under [`src/
 - `revoked_at`: TTL index (`revoked_at_ttl`, controlled by `REVOKED_TOKEN_RETENTION_SECONDS`, default `3600` seconds, max `2147483647`; setting `0` drops/disables the index) for automatic cleanup of revoked tokens (active sessions with `revoked_at: null` are unaffected; logout and account deletion also hard-delete tokens immediately)
 
 ### 6. `revoked_access_tokens`
-- `jti`: **Unique** ascending index (`jti_unique`) storing access-token JTIs revoked on single-session `POST /api/v1/auth/logout`
+- `jti`: **Unique** ascending index (`jti_unique`) storing revoked access-token JTIs and session-family revocation markers (`sid:<family_id>`) written on single-session `POST /api/v1/auth/logout`
 - `expires_at`: TTL index (`revoked_jti_expires_at_ttl`, `expireAfterSeconds: 0`) automatically purging entries after `JWT exp + JWT_LEEWAY_SECONDS + 5s` so logged-out JWTs cannot be accepted during validation leeway
 
 ### 7. `audit_logs`

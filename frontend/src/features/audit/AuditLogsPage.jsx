@@ -60,6 +60,10 @@ const ACTION_OPTIONS = [
   { value: 'user.deleted', label: 'user.deleted' },
   { value: 'profile.updated', label: 'profile.updated' },
   { value: 'profile.password_changed', label: 'profile.password_changed' },
+  {
+    value: 'profile.password_verification_failed',
+    label: 'profile.password_verification_failed',
+  },
   { value: 'profile.account_deleted', label: 'profile.account_deleted' },
   { value: 'auth.registered', label: 'auth.registered' },
   { value: 'auth.login', label: 'auth.login' },

@@ -42,7 +42,7 @@ pub async fn get_profile(
     responses(
         (status = 200, description = "Profile updated", body = ApiResponse<UserResponse>),
         (status = 400, description = "Current password required or incorrect when changing email", body = ErrorResponse),
-        (status = 403, description = "Account is no longer active", body = ErrorResponse),
+        (status = 403, description = "Account is no longer active or temporarily locked", body = ErrorResponse),
         (status = 409, description = "Email already in use or last active Super Administrator protected", body = ErrorResponse),
         (status = 422, description = "Validation error", body = ErrorResponse),
         (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
@@ -82,7 +82,7 @@ pub async fn update_profile(
     responses(
         (status = 200, description = "Password changed successfully", body = ApiResponse<EmptyData>),
         (status = 400, description = "Current password incorrect or new password unchanged", body = ErrorResponse),
-        (status = 403, description = "Account is no longer active", body = ErrorResponse),
+        (status = 403, description = "Account is no longer active or temporarily locked", body = ErrorResponse),
         (status = 422, description = "Validation error", body = ErrorResponse),
         (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
@@ -117,7 +117,7 @@ pub async fn change_password(
     responses(
         (status = 200, description = "Account permanently deleted", body = ApiResponse<EmptyData>),
         (status = 400, description = "Current password is incorrect", body = ErrorResponse),
-        (status = 403, description = "Account is no longer active", body = ErrorResponse),
+        (status = 403, description = "Account is no longer active or temporarily locked", body = ErrorResponse),
         (status = 409, description = "Cannot delete the last active Super Administrator or last active owner of a shared organisation", body = ErrorResponse),
         (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )

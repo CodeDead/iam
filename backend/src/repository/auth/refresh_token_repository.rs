@@ -41,6 +41,11 @@ pub trait RefreshTokenRepository: Send + Sync {
         expires_at: BsonDateTime,
     ) -> Result<(), AppError>;
     async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, AppError>;
+    async fn is_access_token_or_session_revoked(
+        &self,
+        jti: &str,
+        session_family_id: Option<&str>,
+    ) -> Result<bool, AppError>;
 }
 
 pub struct MongoRefreshTokenRepository {
@@ -297,12 +302,23 @@ impl RefreshTokenRepository for MongoRefreshTokenRepository {
     }
 
     async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, AppError> {
-        // Query strictly by `jti` (without `expires_at > now`) so revoked tokens remain blocked
-        // throughout JWT validation leeway until MongoDB's TTL index removes them.
-        let found = self
-            .revoked_jti_collection
-            .find_one(doc! { "jti": jti })
-            .await?;
+        self.is_access_token_or_session_revoked(jti, None).await
+    }
+
+    async fn is_access_token_or_session_revoked(
+        &self,
+        jti: &str,
+        session_family_id: Option<&str>,
+    ) -> Result<bool, AppError> {
+        // Query strictly by `jti` / `sid:{family_id}` (without `expires_at > now`) so revoked
+        // tokens remain blocked throughout JWT validation leeway until MongoDB's TTL index removes them.
+        let filter = if let Some(sid) = session_family_id {
+            let sid_key = format!("sid:{sid}");
+            doc! { "jti": { "$in": [jti, sid_key] } }
+        } else {
+            doc! { "jti": jti }
+        };
+        let found = self.revoked_jti_collection.find_one(filter).await?;
         Ok(found.is_some())
     }
 }

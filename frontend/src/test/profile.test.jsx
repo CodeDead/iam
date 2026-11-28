@@ -184,6 +184,47 @@ describe('ProfilePage account deletion', () => {
     expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
   });
 
+  it('informs the user when email change transitions account to pending_verification', async () => {
+    const user = userEvent.setup();
+    profileService.updateProfile.mockResolvedValue({
+      ...regularUser,
+      email: 'jane.verify@example.com',
+      email_verified: false,
+      status: 'pending_verification',
+    });
+
+    renderWithProviders(<AppRoutes />, {
+      initialEntries: ['/profile'],
+      initialSession: {
+        user: regularUser,
+        permissions: ['profile.read', 'profile.update'],
+      },
+    });
+
+    const emailInput = await screen.findByLabelText(/email address/i);
+    await user.clear(emailInput);
+    await user.type(emailInput, 'jane.verify@example.com');
+
+    const pwConfirm = await screen.findByLabelText(
+      /current password \(required to change email\)/i
+    );
+    await user.type(pwConfirm, 'StrongPass123!');
+    await user.click(screen.getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(profileService.updateProfile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          email: 'jane.verify@example.com',
+          current_password: 'StrongPass123!',
+        })
+      );
+    });
+    expect(
+      await screen.findByText(/verify your new email address before signing in again/i)
+    ).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+  });
+
   it('allows signing out all devices via logoutAll', async () => {
     const user = userEvent.setup();
     authService.logoutAll.mockResolvedValue();

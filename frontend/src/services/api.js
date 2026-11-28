@@ -17,6 +17,7 @@ let lastSyncedSession = null;
 let lastSyncedAt = 0;
 let lastLoggedOutAt = 0;
 let lastRefreshFailedAt = 0;
+let lastSessionEstablishedAt = 0;
 const syncWaiters = new Set();
 
 let sessionCallbacks = {
@@ -48,8 +49,12 @@ function handleBroadcastMessage(event) {
   }
 
   if (message.type === 'AUTH_REFRESHED' && message.payload?.access_token) {
-    // Reject late or stale refresh broadcasts while logging out or sent prior to logout.
-    if (isLoggingOut || (typeof message.sentAt === 'number' && message.sentAt < lastLoggedOutAt)) {
+    // Reject late or stale refresh broadcasts while logging out or sent prior to a local logout/login.
+    if (
+      isLoggingOut ||
+      (typeof message.sentAt === 'number' &&
+        (message.sentAt < lastLoggedOutAt || message.sentAt < lastSessionEstablishedAt))
+    ) {
       return;
     }
     lastSyncedSession = message.payload;
@@ -63,6 +68,9 @@ function handleBroadcastMessage(event) {
     }
     notifySyncWaiters({ type: 'refreshed', data: message.payload });
   } else if (message.type === 'AUTH_LOGGED_OUT') {
+    if (typeof message.sentAt === 'number' && message.sentAt < lastSessionEstablishedAt) {
+      return;
+    }
     lastSyncedSession = null;
     lastSyncedAt = 0;
     lastLoggedOutAt = Date.now();
@@ -74,6 +82,12 @@ function handleBroadcastMessage(event) {
     }
     notifySyncWaiters({ type: 'logged_out' });
   } else if (message.type === 'AUTH_REFRESH_FAILED') {
+    if (
+      typeof message.sentAt === 'number' &&
+      (message.sentAt < lastSessionEstablishedAt || message.sentAt < lastSyncedAt)
+    ) {
+      return;
+    }
     lastSyncedSession = null;
     lastSyncedAt = 0;
     lastRefreshFailedAt = Date.now();
@@ -118,13 +132,14 @@ export function broadcastAuthLoggedOut() {
   refreshPromise = null;
   lastSyncedSession = null;
   lastSyncedAt = 0;
-  lastLoggedOutAt = Date.now();
+  const now = Date.now();
+  lastLoggedOutAt = now;
   const channel = ensureBroadcastChannel();
   if (!channel) {
     return;
   }
   try {
-    channel.postMessage({ type: 'AUTH_LOGGED_OUT' });
+    channel.postMessage({ type: 'AUTH_LOGGED_OUT', sentAt: now });
   } catch {
     // Ignore closed/unsupported channel errors.
   }
@@ -133,13 +148,14 @@ export function broadcastAuthLoggedOut() {
 function broadcastAuthRefreshFailed() {
   lastSyncedSession = null;
   lastSyncedAt = 0;
-  lastRefreshFailedAt = Date.now();
+  const now = Date.now();
+  lastRefreshFailedAt = now;
   const channel = ensureBroadcastChannel();
   if (!channel) {
     return;
   }
   try {
-    channel.postMessage({ type: 'AUTH_REFRESH_FAILED' });
+    channel.postMessage({ type: 'AUTH_REFRESH_FAILED', sentAt: now });
   } catch {
     // Ignore closed/unsupported channel errors.
   }
@@ -166,6 +182,7 @@ export function establishAuthSession({ accessToken: nextAccess, csrfToken: nextC
   authEpoch += 1;
   refreshPromise = null;
   isLoggingOut = false;
+  lastSessionEstablishedAt = Date.now();
   setAuthTokens({ accessToken: nextAccess, csrfToken: nextCsrf });
 }
 
@@ -192,6 +209,7 @@ export function resetCrossTabSyncState() {
   lastSyncedAt = 0;
   lastLoggedOutAt = 0;
   lastRefreshFailedAt = 0;
+  lastSessionEstablishedAt = 0;
   syncWaiters.clear();
   if (authBroadcastChannel) {
     try {

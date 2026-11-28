@@ -3,6 +3,7 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use mongodb::bson::DateTime as BsonDateTime;
 use serde_json::json;
+use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -45,6 +46,7 @@ pub struct ProfileService {
     organisation_repo: Arc<dyn OrganisationRepository>,
     permission_cache: PermissionCache,
     audit_service: AuditService,
+    super_admin_lock: Arc<AsyncMutex<()>>,
 }
 
 impl ProfileService {
@@ -68,7 +70,13 @@ impl ProfileService {
             organisation_repo,
             permission_cache,
             audit_service,
+            super_admin_lock: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    pub fn with_super_admin_lock(mut self, lock: Arc<AsyncMutex<()>>) -> Self {
+        self.super_admin_lock = lock;
+        self
     }
 
     pub async fn get_profile(&self, actor: &AuthenticatedUser) -> Result<UserResponse, AppError> {
@@ -120,13 +128,7 @@ impl ProfileService {
                         "Current password is required to change your email address",
                     )
                 })?;
-                if self.settings.app.require_email_verification {
-                    self.ensure_not_last_active_super_admin(
-                        &user,
-                        "Cannot change email for the last active Super Administrator while email verification is required",
-                    )
-                    .await?;
-                }
+                ensure_not_temporarily_locked(&user)?;
                 let valid = verify_password(current_password, user.password_hash.clone()).await?;
                 if !valid {
                     self.record_invalid_current_password(actor, &user, "email_change")
@@ -152,6 +154,19 @@ impl ProfileService {
         let email_changed = next_email.is_some();
         let next_profile = req.profile.map(|p| p.into_patch());
 
+        // Serialize last-Super-Admin verification-transition checks across concurrent requests.
+        let _sa_guard = if email_changed && self.settings.app.require_email_verification {
+            let guard = self.super_admin_lock.lock().await;
+            self.ensure_not_last_active_super_admin(
+                &user,
+                "Cannot change email for the last active Super Administrator while email verification is required",
+            )
+            .await?;
+            Some(guard)
+        } else {
+            None
+        };
+
         // Field-scoped atomic $set with status=active guard prevents overwriting concurrent
         // admin disables, role revocations, or password changes. Changing email also bumps
         // token_version and (when configured) transitions the account to pending_verification.
@@ -173,6 +188,7 @@ impl ProfileService {
                     "Account is no longer active and cannot update its profile",
                 )
             })?;
+        drop(_sa_guard);
 
         if email_changed {
             self.refresh_token_repo
@@ -237,6 +253,7 @@ impl ProfileService {
             .await?
             .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
 
+        ensure_not_temporarily_locked(&user)?;
         let valid =
             verify_password((*current_password).clone(), user.password_hash.clone()).await?;
         if !valid {
@@ -300,6 +317,7 @@ impl ProfileService {
             .await?
             .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
 
+        ensure_not_temporarily_locked(&user)?;
         let valid = verify_password(req.current_password, user.password_hash.clone()).await?;
         if !valid {
             self.record_invalid_current_password(actor, &user, "account_delete")
@@ -310,14 +328,17 @@ impl ProfileService {
             ));
         }
 
-        self.ensure_not_last_active_super_admin(
-            &user,
-            "Cannot delete the last active Super Administrator account",
-        )
-        .await?;
+        let deleted = {
+            let _sa_guard = self.super_admin_lock.lock().await;
+            self.ensure_not_last_active_super_admin(
+                &user,
+                "Cannot delete the last active Super Administrator account",
+            )
+            .await?;
 
-        validate_user_memberships_for_account_delete(&self.organisation_repo, user.id).await?;
-        let deleted = self.user_repo.delete_if_active(user.id).await?;
+            validate_user_memberships_for_account_delete(&self.organisation_repo, user.id).await?;
+            self.user_repo.delete_if_active(user.id).await?
+        };
         if !deleted {
             if self.user_repo.find_by_id(user.id).await?.is_some() {
                 return Err(AppError::forbidden(
@@ -381,7 +402,6 @@ impl ProfileService {
         let max_attempts = self.settings.app.max_failed_login_attempts;
         if max_attempts > 0 {
             let now = BsonDateTime::now();
-            let was_already_locked = user.is_temporarily_locked(now);
             let lockout_secs =
                 i64::try_from(self.settings.app.account_lockout_seconds).unwrap_or(900);
             let lockout_until = chrono_to_bson_dt(Utc::now() + Duration::seconds(lockout_secs));
@@ -389,11 +409,11 @@ impl ProfileService {
                 .user_repo
                 .record_failed_login(user.id, now, max_attempts, lockout_until)
                 .await
-                && !was_already_locked
                 && after_fail.failed_login_attempts >= max_attempts
                 && after_fail.is_temporarily_locked(now)
             {
-                // Revoke active sessions when a stolen access token repeatedly fails password confirmation.
+                // Revoke active sessions whenever failed password confirmations reach lockout
+                // (even if the account was already locked via /auth/login before this attempt).
                 let _ = self.user_repo.increment_token_version(user.id, now).await;
                 let _ = self.refresh_token_repo.revoke_all_for_user(user.id).await;
                 self.permission_cache.invalidate_user(user.id).await;
@@ -437,4 +457,16 @@ impl ProfileService {
             )
             .await;
     }
+}
+
+fn ensure_not_temporarily_locked(
+    user: &crate::repository::user::dao::user::User,
+) -> Result<(), AppError> {
+    if user.is_temporarily_locked(BsonDateTime::now()) {
+        return Err(AppError::forbidden(
+            "ACCOUNT_TEMPORARILY_LOCKED",
+            "Account is temporarily locked due to too many failed password attempts; please try again later",
+        ));
+    }
+    Ok(())
 }

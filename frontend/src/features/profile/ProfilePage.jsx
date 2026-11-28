@@ -156,9 +156,12 @@ const ProfilePage = () => {
       }
       const updated = await profileService.updateProfile(payload);
       if (emailChanged) {
+        const requiresVerification = updated?.status === 'pending_verification';
         notifications.show({
           title: 'Email updated',
-          message: 'Your email was changed and all sessions were revoked. Please sign in again.',
+          message: requiresVerification
+            ? 'Your email was changed and all sessions were revoked. Verify your new email address before signing in again.'
+            : 'Your email was changed and all sessions were revoked. Please sign in again.',
           color: 'green',
         });
         endSession();

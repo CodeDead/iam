@@ -701,9 +701,10 @@ fn attach_auth_cookies(
         .path("/")
         .max_age(max_age);
 
-    if !settings.domain.trim().is_empty() {
-        refresh_builder = refresh_builder.domain(settings.domain.clone());
-        csrf_builder = csrf_builder.domain(settings.domain.clone());
+    let domain = settings.domain.trim();
+    if !domain.is_empty() {
+        refresh_builder = refresh_builder.domain(domain.to_string());
+        csrf_builder = csrf_builder.domain(domain.to_string());
     }
 
     response.cookie(refresh_builder.finish());
@@ -727,9 +728,10 @@ pub(crate) fn clear_auth_cookies(
         .same_site(same_site)
         .path("/");
 
-    if !settings.domain.trim().is_empty() {
-        refresh_cookie_builder = refresh_cookie_builder.domain(settings.domain.clone());
-        csrf_cookie_builder = csrf_cookie_builder.domain(settings.domain.clone());
+    let domain = settings.domain.trim();
+    if !domain.is_empty() {
+        refresh_cookie_builder = refresh_cookie_builder.domain(domain.to_string());
+        csrf_cookie_builder = csrf_cookie_builder.domain(domain.to_string());
     }
 
     let mut refresh_cookie = refresh_cookie_builder.finish();

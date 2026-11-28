@@ -160,7 +160,7 @@ async fn authenticate_request(req: &ServiceRequest) -> Result<AuthenticatedUser,
 
     if state
         .refresh_token_repo
-        .is_access_token_revoked(&claims.jti)
+        .is_access_token_or_session_revoked(&claims.jti, claims.sid.as_deref())
         .await?
     {
         return Err(AppError::unauthorized(

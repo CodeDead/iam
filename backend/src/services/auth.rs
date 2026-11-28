@@ -37,7 +37,7 @@ use crate::{
     },
     security::{
         csrf::{constant_time_eq, generate_opaque_token, sha256_hex},
-        jwt::JwtService,
+        jwt::{JWT_LEEWAY_SECONDS, JwtService},
         password::{hash_password, verify_dummy_password, verify_password},
     },
     services::audit::{AuditEvent, AuditService},
@@ -528,48 +528,80 @@ impl AuthService {
 
         let now = BsonDateTime::now();
 
-        // Reuse detection: a revoked refresh token presented again indicates theft/replay.
-        // Only treat expired tokens as reuse if they were previously rotated (replaced_by_hash).
-        if stored.is_revoked() && (!stored.is_expired(now) || stored.replaced_by_hash.is_some()) {
-            self.refresh_token_repo
-                .revoke_family(&stored.family_id)
-                .await?;
-            let _ = self
-                .user_repo
-                .increment_token_version(stored.user_id, now)
-                .await;
-            self.permission_cache.invalidate_user(stored.user_id).await;
-            let user_email = self
-                .user_repo
-                .find_by_id(stored.user_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|u| u.email);
-            self.audit_service
-                .record(
-                    AuditEvent::system(
-                        "auth.refresh_token_reused",
-                        "auth",
-                        "Revoked refresh token reuse detected; token family and active sessions revoked",
+        // Reuse detection: a revoked refresh token presented again indicates theft/replay,
+        // EXCEPT when the token was never rotated (`replaced_by_hash.is_none()`) and its bound
+        // `token_version` has already been superseded by a legitimate session-wide revocation
+        // (e.g., password/email/role change or admin disable) — returning `SESSION_REVOKED`
+        // prevents an old device from clobbering a user's newly established session or emitting
+        // a false-positive breach alert.
+        if stored.is_revoked() {
+            if stored.replaced_by_hash.is_none()
+                && let Some(expected_tv) = stored.token_version
+            {
+                let user = self
+                    .user_repo
+                    .find_by_id(stored.user_id)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::unauthorized(
+                            "INVALID_SESSION",
+                            "Account associated with token not found",
+                        )
+                    })?;
+                if expected_tv != user.token_version {
+                    return Err(AppError::unauthorized(
+                        "SESSION_REVOKED",
+                        "Authentication session has been revoked; please sign in again",
+                    ));
+                }
+            }
+
+            if !stored.is_expired(now) || stored.replaced_by_hash.is_some() {
+                self.refresh_token_repo
+                    .revoke_family(&stored.family_id)
+                    .await?;
+                let _ = self
+                    .user_repo
+                    .increment_token_version(stored.user_id, now)
+                    .await;
+                self.permission_cache.invalidate_user(stored.user_id).await;
+                let user_email = self
+                    .user_repo
+                    .find_by_id(stored.user_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|u| u.email);
+                self.audit_service
+                    .record(
+                        AuditEvent::system(
+                            "auth.refresh_token_reused",
+                            "auth",
+                            "Revoked refresh token reuse detected; token family and active sessions revoked",
+                        )
+                        .with_actor(Some(stored.user_id), user_email.clone())
+                        .with_resource(
+                            stored.user_id.to_hex(),
+                            user_email.unwrap_or_else(|| stored.user_id.to_hex()),
+                        )
+                        .with_details(json!({
+                            "family_id": stored.family_id,
+                            "transport": stored.transport.as_str(),
+                            "presented_transport": presented_transport.as_str(),
+                            "ip_address": ip_address,
+                        }))
+                        .as_warning(),
                     )
-                    .with_actor(Some(stored.user_id), user_email.clone())
-                    .with_resource(
-                        stored.user_id.to_hex(),
-                        user_email.unwrap_or_else(|| stored.user_id.to_hex()),
-                    )
-                    .with_details(json!({
-                        "family_id": stored.family_id,
-                        "transport": stored.transport.as_str(),
-                        "presented_transport": presented_transport.as_str(),
-                        "ip_address": ip_address,
-                    }))
-                    .as_warning(),
-                )
-                .await;
+                    .await;
+                return Err(AppError::unauthorized(
+                    "REFRESH_TOKEN_REUSED",
+                    "Refresh token has already been used or revoked; session terminated",
+                ));
+            }
+
             return Err(AppError::unauthorized(
-                "REFRESH_TOKEN_REUSED",
-                "Refresh token has already been used or revoked; session terminated",
+                "REFRESH_TOKEN_EXPIRED",
+                "Refresh token has expired; please sign in again",
             ));
         }
 
@@ -689,19 +721,32 @@ impl AuthService {
             .await?;
 
         if !rotated {
-            // Re-check whether the token was concurrently deleted by a legitimate `/auth/logout`
-            // vs. concurrently rotated/revoked. Only trigger global token-reuse revocation if the
-            // token record still exists (indicating concurrent replay/rotation).
-            let still_exists = self
-                .refresh_token_repo
-                .find_by_hash(&token_hash)
-                .await?
-                .is_some();
-            if !still_exists {
+            // Re-check whether the token was concurrently deleted by `/auth/logout`, concurrently
+            // revoked by a password/email/role/status change (version bump without rotation),
+            // or concurrently rotated/replayed. Only trigger global token-reuse remediation on
+            // genuine replay/concurrent rotation.
+            let Some(latest_token) = self.refresh_token_repo.find_by_hash(&token_hash).await?
+            else {
                 return Err(AppError::unauthorized(
                     "INVALID_REFRESH_TOKEN",
                     "Refresh token is invalid",
                 ));
+            };
+            if latest_token.replaced_by_hash.is_none()
+                && let Some(expected_tv) = latest_token.token_version
+            {
+                let latest_user = self.user_repo.find_by_id(user.id).await?.ok_or_else(|| {
+                    AppError::unauthorized(
+                        "INVALID_SESSION",
+                        "Account associated with token not found",
+                    )
+                })?;
+                if expected_tv != latest_user.token_version {
+                    return Err(AppError::unauthorized(
+                        "SESSION_REVOKED",
+                        "Authentication session has been revoked; please sign in again",
+                    ));
+                }
             }
             self.refresh_token_repo
                 .revoke_family(&stored.family_id)
@@ -747,6 +792,7 @@ impl AuthService {
 
         self.build_auth_session(
             user,
+            &stored.family_id,
             new_raw_token,
             new_csrf_token,
             refresh_expires,
@@ -874,6 +920,19 @@ impl AuthService {
                     return Ok(());
                 }
 
+                // Revoke all non-expired access tokens bound to this session family (`sid`) even
+                // when logout is called without an Authorization header or after earlier rotations.
+                let sid_denylist_ttl = self
+                    .jwt_service
+                    .access_token_ttl_seconds()
+                    .saturating_add(JWT_LEEWAY_SECONDS as i64)
+                    .saturating_add(5);
+                let sid_expires_at =
+                    chrono_to_bson_dt(Utc::now() + Duration::seconds(sid_denylist_ttl));
+                self.refresh_token_repo
+                    .revoke_access_token_jti(&format!("sid:{}", stored.family_id), sid_expires_at)
+                    .await?;
+
                 if !stored.is_expired(now) {
                     self.refresh_token_repo
                         .delete_family(&stored.family_id)
@@ -993,6 +1052,7 @@ impl AuthService {
         self.refresh_token_repo.create(&record).await?;
         self.build_auth_session(
             user,
+            &record.family_id,
             raw_refresh_token,
             csrf_token,
             refresh_expires,
@@ -1004,14 +1064,17 @@ impl AuthService {
     async fn build_auth_session(
         &self,
         user: User,
+        family_id: &str,
         raw_refresh_token: String,
         csrf_token: Option<String>,
         refresh_expires_at: DateTime<Utc>,
         transport: RefreshTokenTransport,
     ) -> Result<AuthSession, AppError> {
-        let (access_token, expires_at) = self
-            .jwt_service
-            .generate_access_token(user.id, user.token_version)?;
+        let (access_token, expires_at) = self.jwt_service.generate_access_token_for_session(
+            user.id,
+            user.token_version,
+            family_id,
+        )?;
         let (role_summaries, permissions) = self.load_roles_and_permissions(&user).await?;
         let user_response =
             UserResponse::from_user(user, role_summaries, Some(permissions.clone()));

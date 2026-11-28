@@ -226,6 +226,8 @@ impl UserRepository for InMemoryUserRepository {
         if let Some(email) = email {
             user.email = email;
             user.email_verified = false;
+            user.failed_login_attempts = 0;
+            user.locked_until = None;
             user.token_version = user.token_version.saturating_add(1);
             if require_email_verification {
                 user.status = AccountStatus::PendingVerification;
@@ -399,6 +401,8 @@ impl UserRepository for InMemoryUserRepository {
             && user.status == AccountStatus::Active
         {
             user.password_hash = password_hash.to_string();
+            user.failed_login_attempts = 0;
+            user.locked_until = None;
             user.token_version = user.token_version.saturating_add(1);
             user.updated_at = now;
             return Ok(true);
@@ -1070,7 +1074,24 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
     }
 
     async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, AppError> {
-        Ok(self.revoked_jtis.read().await.contains_key(jti))
+        self.is_access_token_or_session_revoked(jti, None).await
+    }
+
+    async fn is_access_token_or_session_revoked(
+        &self,
+        jti: &str,
+        session_family_id: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let guard = self.revoked_jtis.read().await;
+        if guard.contains_key(jti) {
+            return Ok(true);
+        }
+        if let Some(sid) = session_family_id
+            && guard.contains_key(&format!("sid:{sid}"))
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 

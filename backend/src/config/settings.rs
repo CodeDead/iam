@@ -460,6 +460,9 @@ fn is_valid_cookie_domain(domain: &str) -> bool {
         && bare
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && bare
+            .split('.')
+            .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
 }
 
 fn is_valid_cookie_name(name: &str) -> bool {
@@ -487,13 +490,29 @@ fn is_valid_cookie_name(name: &str) -> bool {
         })
 }
 
+fn is_valid_origin_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && host
+            .split('.')
+            .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
+}
+
 fn is_valid_origin_authority(authority: &str) -> bool {
     if authority.is_empty()
         || authority.contains('@')
         || authority.contains('/')
         || authority.contains('?')
         || authority.contains('#')
-        || authority.chars().any(char::is_whitespace)
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return false;
     }
@@ -514,18 +533,24 @@ fn is_valid_origin_authority(authority: &str) -> bool {
     }
     match authority.split_once(':') {
         Some((host, port)) => {
-            !host.is_empty() && !port.contains(':') && port.parse::<u16>().is_ok_and(|n| n > 0)
+            is_valid_origin_host(host)
+                && !port.contains(':')
+                && port.parse::<u16>().is_ok_and(|n| n > 0)
         }
-        None => true,
+        None => is_valid_origin_host(authority),
     }
 }
 
 fn is_valid_https_origin(raw: &str) -> bool {
     let normalized = raw.trim().trim_end_matches('/');
-    let Some(authority) = normalized
-        .strip_prefix("https://")
-        .or_else(|| normalized.strip_prefix("HTTPS://"))
-    else {
+    let prefix_len = "https://".len();
+    let Some(prefix) = normalized.get(..prefix_len) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    let Some(authority) = normalized.get(prefix_len..) else {
         return false;
     };
     is_valid_origin_authority(authority)

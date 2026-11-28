@@ -349,6 +349,24 @@ impl OrganisationService {
 
         let created = self.organisation_repo.create(&org).await?;
 
+        // Re-verify self-service ownership quota after insert (with compensating rollback) so
+        // concurrent creation requests across workers/replicas cannot exceed the limit.
+        if !has_global_create && include_creator {
+            let owned_after = self
+                .organisation_repo
+                .count_active_owned_by_user(actor.user_id)
+                .await? as usize;
+            if owned_after > MAX_SELF_SERVICE_OWNED_ORGANISATIONS {
+                let _ = self.organisation_repo.delete(created.id).await;
+                return Err(AppError::conflict(
+                    "ORGANISATION_LIMIT_REACHED",
+                    format!(
+                        "You may own at most {MAX_SELF_SERVICE_OWNED_ORGANISATIONS} organisations"
+                    ),
+                ));
+            }
+        }
+
         self.audit_service
             .record(
                 AuditEvent::by_actor(

@@ -20,6 +20,7 @@ import { IconEdit, IconEye, IconPlus, IconSearch, IconTrash } from '@tabler/icon
 import ErrorAlert from '../../components/common/ErrorAlert';
 import PageHeader from '../../components/common/PageHeader';
 import PermissionGuard from '../../components/common/PermissionGuard';
+import { useAuth } from '../../hooks/useAuth';
 import { usePermissions } from '../../hooks/usePermissions';
 import { permissionService } from '../../services/permissionService';
 import { roleService } from '../../services/roleService';
@@ -29,7 +30,9 @@ import RoleDetailModal from './RoleDetailModal';
 import RoleFormModal from './RoleFormModal';
 
 const RolesPage = () => {
+  const { user } = useAuth();
   const { hasPermission } = usePermissions();
+  const isSuperAdmin = (user?.roles || []).some((role) => role?.name === 'Super Administrator');
   const [rolesData, setRolesData] = useState({ items: [], total: 0, page: 1, total_pages: 1 });
   const [allPermissions, setAllPermissions] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -222,19 +225,21 @@ const RolesPage = () => {
                           </Tooltip>
 
                           <PermissionGuard permission="roles.update">
-                            <Tooltip label="Edit role & permissions">
-                              <ActionIcon
-                                variant="subtle"
-                                color="indigo"
-                                aria-label={`Edit ${role.name}`}
-                                onClick={() => {
-                                  setEditingRole(role);
-                                  setFormOpen(true);
-                                }}
-                              >
-                                <IconEdit size={16} />
-                              </ActionIcon>
-                            </Tooltip>
+                            {(!role.is_system || isSuperAdmin) && (
+                              <Tooltip label="Edit role & permissions">
+                                <ActionIcon
+                                  variant="subtle"
+                                  color="indigo"
+                                  aria-label={`Edit ${role.name}`}
+                                  onClick={() => {
+                                    setEditingRole(role);
+                                    setFormOpen(true);
+                                  }}
+                                >
+                                  <IconEdit size={16} />
+                                </ActionIcon>
+                              </Tooltip>
+                            )}
                           </PermissionGuard>
 
                           <PermissionGuard permission="roles.delete">

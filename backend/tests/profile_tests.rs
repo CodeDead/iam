@@ -400,3 +400,153 @@ async fn partial_profile_update_preserves_omitted_fields_and_clears_explicit_nul
     );
     assert_eq!(clear_body["data"]["profile"]["bio"], "Updated bio only");
 }
+
+#[actix_web::test]
+async fn profile_password_endpoints_enforce_temporary_account_lockout_and_revoke_sessions() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    // 1. Register user A (active session) and lock their account via 5 failed /auth/login attempts
+    let reg_a = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Locked",
+                "last_name": "ProfileA",
+                "email": "locked-profile-a@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(reg_a.status(), StatusCode::CREATED);
+    let token_a = test::read_body_json::<Value, _>(reg_a).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for _ in 0..5 {
+        let fail_login = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({
+                    "email": "locked-profile-a@test.local",
+                    "password": "WrongPassword999!"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(fail_login.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // While temporarily locked, password-verified profile mutations must be rejected with 403
+    // ACCOUNT_TEMPORARILY_LOCKED (cannot bypass lockout to brute-force current_password).
+    let locked_pw = test::call_service(
+        &app,
+        test::TestRequest::patch()
+            .uri("/api/v1/profile/password")
+            .insert_header(("Authorization", format!("Bearer {token_a}")))
+            .set_json(json!({
+                "current_password": "StrongPassword123!",
+                "new_password": "NewStrongPassword456!",
+                "new_password_confirmation": "NewStrongPassword456!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(locked_pw.status(), StatusCode::FORBIDDEN);
+    let locked_pw_body: Value = test::read_body_json(locked_pw).await;
+    assert_eq!(
+        locked_pw_body["error"]["code"],
+        "ACCOUNT_TEMPORARILY_LOCKED"
+    );
+
+    let locked_email = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {token_a}")))
+            .set_json(json!({
+                "email": "locked-profile-a-new@test.local",
+                "current_password": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(locked_email.status(), StatusCode::FORBIDDEN);
+    let locked_email_body: Value = test::read_body_json(locked_email).await;
+    assert_eq!(
+        locked_email_body["error"]["code"],
+        "ACCOUNT_TEMPORARILY_LOCKED"
+    );
+
+    let locked_delete = test::call_service(
+        &app,
+        test::TestRequest::delete()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {token_a}")))
+            .set_json(json!({ "current_password": "StrongPassword123!" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(locked_delete.status(), StatusCode::FORBIDDEN);
+    let locked_delete_body: Value = test::read_body_json(locked_delete).await;
+    assert_eq!(
+        locked_delete_body["error"]["code"],
+        "ACCOUNT_TEMPORARILY_LOCKED"
+    );
+
+    // 2. Register user B and fail 5 current_password checks -> locks account & revokes active session
+    let reg_b = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Locked",
+                "last_name": "ProfileB",
+                "email": "locked-profile-b@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(reg_b.status(), StatusCode::CREATED);
+    let token_b = test::read_body_json::<Value, _>(reg_b).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for _ in 0..5 {
+        let wrong = test::call_service(
+            &app,
+            test::TestRequest::patch()
+                .uri("/api/v1/profile/password")
+                .insert_header(("Authorization", format!("Bearer {token_b}")))
+                .set_json(json!({
+                    "current_password": "WrongPassword999!",
+                    "new_password": "NewStrongPassword456!",
+                    "new_password_confirmation": "NewStrongPassword456!"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let me_b_after = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header(("Authorization", format!("Bearer {token_b}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(me_b_after.status(), StatusCode::UNAUTHORIZED);
+}

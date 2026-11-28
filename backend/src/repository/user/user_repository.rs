@@ -237,6 +237,8 @@ impl UserRepository for MongoUserRepository {
         if let Some(email) = email {
             set_doc.insert("email", email);
             set_doc.insert("email_verified", false);
+            set_doc.insert("failed_login_attempts", 0_i32);
+            set_doc.insert("locked_until", Bson::Null);
             if require_email_verification {
                 set_doc.insert("status", AccountStatus::PendingVerification.as_str());
             }
@@ -396,28 +398,50 @@ impl UserRepository for MongoUserRepository {
             .return_document(ReturnDocument::After)
             .build();
         let expected_tv_i64 = i64::try_from(expected_token_version).unwrap_or(i64::MAX);
+        let filter = if expected_token_version == 0 {
+            doc! {
+                "_id": id,
+                "status": AccountStatus::Active.as_str(),
+                "$and": [
+                    {
+                        "$or": [
+                            { "token_version": 0_i64 },
+                            { "token_version": { "$exists": false } },
+                        ]
+                    },
+                    {
+                        "$or": [
+                            { "locked_until": null },
+                            { "locked_until": { "$exists": false } },
+                            { "locked_until": { "$lte": now } },
+                        ]
+                    },
+                ],
+            }
+        } else {
+            doc! {
+                "_id": id,
+                "status": AccountStatus::Active.as_str(),
+                "token_version": expected_tv_i64,
+                "$or": [
+                    { "locked_until": null },
+                    { "locked_until": { "$exists": false } },
+                    { "locked_until": { "$lte": now } },
+                ],
+            }
+        };
+        let mut set_doc = doc! {
+            "last_login_at": now,
+            "updated_at": now,
+            "failed_login_attempts": 0_i32,
+            "locked_until": Bson::Null,
+        };
+        if expected_token_version == 0 {
+            set_doc.insert("token_version", 0_i64);
+        }
         let updated = self
             .collection
-            .find_one_and_update(
-                doc! {
-                    "_id": id,
-                    "status": AccountStatus::Active.as_str(),
-                    "token_version": expected_tv_i64,
-                    "$or": [
-                        { "locked_until": null },
-                        { "locked_until": { "$exists": false } },
-                        { "locked_until": { "$lte": now } },
-                    ],
-                },
-                doc! {
-                    "$set": {
-                        "last_login_at": now,
-                        "updated_at": now,
-                        "failed_login_attempts": 0_i32,
-                        "locked_until": Bson::Null,
-                    }
-                },
-            )
+            .find_one_and_update(filter, doc! { "$set": set_doc })
             .with_options(options)
             .await?;
         Ok(updated)
@@ -508,6 +532,8 @@ impl UserRepository for MongoUserRepository {
                     "$set": {
                         "password_hash": password_hash,
                         "updated_at": now,
+                        "failed_login_attempts": 0_i32,
+                        "locked_until": Bson::Null,
                     },
                     "$inc": { "token_version": 1_i64 }
                 },

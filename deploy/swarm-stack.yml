@@ -66,6 +66,7 @@ services:
       RATE_LIMIT_AUTH_PER_MINUTE: ${RATE_LIMIT_AUTH_PER_MINUTE:-20}
       RATE_LIMIT_API_PER_MINUTE: ${RATE_LIMIT_API_PER_MINUTE:-300}
       # Trust X-Forwarded-For / X-Real-IP from trusted Traefik proxy CIDRs.
+      # Narrow TRUSTED_PROXY_CIDRS to your reverse proxy's specific subnet/IP in shared VPCs/clusters.
       # Enable TRUST_CF_CONNECTING_IP=true ONLY when origin firewalling or Cloudflare Tunnel guarantees no direct ingress.
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
       TRUST_CF_CONNECTING_IP: ${TRUST_CF_CONNECTING_IP:-false}

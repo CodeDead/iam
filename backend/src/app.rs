@@ -104,6 +104,8 @@ impl AppState {
             audit_service.clone(),
         );
 
+        let super_admin_lock = Arc::new(tokio::sync::Mutex::new(()));
+
         let user_service = UserService::new(
             Arc::clone(&user_repo),
             Arc::clone(&role_repo),
@@ -113,7 +115,8 @@ impl AppState {
             permission_cache.clone(),
             audit_service.clone(),
             settings.app.require_email_verification,
-        );
+        )
+        .with_super_admin_lock(Arc::clone(&super_admin_lock));
 
         let role_service = RoleService::new(
             Arc::clone(&role_repo),
@@ -145,7 +148,8 @@ impl AppState {
             Arc::clone(&organisation_repo),
             permission_cache.clone(),
             audit_service.clone(),
-        );
+        )
+        .with_super_admin_lock(super_admin_lock);
 
         let dashboard_service = DashboardService::new(
             Arc::clone(&user_repo),

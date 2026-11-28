@@ -2,6 +2,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use mongodb::bson::{DateTime as BsonDateTime, oid::ObjectId};
 use serde_json::json;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     common::{
@@ -50,6 +51,7 @@ pub struct UserService {
     permission_cache: PermissionCache,
     audit_service: AuditService,
     require_email_verification: bool,
+    super_admin_lock: Arc<AsyncMutex<()>>,
 }
 
 impl UserService {
@@ -73,7 +75,13 @@ impl UserService {
             permission_cache,
             audit_service,
             require_email_verification,
+            super_admin_lock: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    pub fn with_super_admin_lock(mut self, lock: Arc<AsyncMutex<()>>) -> Self {
+        self.super_admin_lock = lock;
+        self
     }
 
     pub async fn list(
@@ -162,6 +170,8 @@ impl UserService {
                 .find_by_name(ROLE_USER)
                 .await?
                 .ok_or_else(|| AppError::internal("Default 'User' role not found"))?;
+            self.ensure_actor_can_assign_roles(actor, std::slice::from_ref(&default_role))
+                .await?;
             vec![default_role]
         } else {
             actor.require_permission("users.assign_roles")?;
@@ -282,12 +292,17 @@ impl UserService {
             && self.require_email_verification
             && !next_email_verified.unwrap_or(false)
             && user.status == AccountStatus::Active;
-        if transition_to_pending && self.user_has_super_admin_role(&user).await? {
-            self.ensure_not_last_active_super_admin().await?;
-        }
         let next_status = transition_to_pending.then_some(AccountStatus::PendingVerification);
         let profile_updated = req.profile.is_some();
         let next_profile = req.profile.map(|p| p.into_patch());
+
+        let _sa_guard = if transition_to_pending && self.user_has_super_admin_role(&user).await? {
+            let guard = self.super_admin_lock.lock().await;
+            self.ensure_not_last_active_super_admin().await?;
+            Some(guard)
+        } else {
+            None
+        };
 
         let updated = self
             .user_repo
@@ -304,6 +319,7 @@ impl UserService {
             )
             .await?
             .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
+        drop(_sa_guard);
         if email_changed {
             self.refresh_token_repo
                 .revoke_all_for_user(updated.id)
@@ -360,12 +376,16 @@ impl UserService {
         }
         self.ensure_actor_can_manage_target(actor, &user).await?;
 
-        if target_is_super_admin
+        let _sa_guard = if target_is_super_admin
             && user.status == AccountStatus::Active
             && req.status != AccountStatus::Active
         {
+            let guard = self.super_admin_lock.lock().await;
             self.ensure_not_last_active_super_admin().await?;
-        }
+            Some(guard)
+        } else {
+            None
+        };
 
         let previous_status = user.status;
         let bump_token_version = req.status != AccountStatus::Active;
@@ -379,6 +399,7 @@ impl UserService {
             )
             .await?
             .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
+        drop(_sa_guard);
         if req.status != AccountStatus::Active {
             self.refresh_token_repo
                 .revoke_all_for_user(updated.id)
@@ -432,12 +453,19 @@ impl UserService {
         }
         self.ensure_actor_can_manage_target(actor, &user).await?;
 
-        if target_is_super_admin && user.status == AccountStatus::Active {
-            self.ensure_not_last_active_super_admin().await?;
-        }
+        let deleted = {
+            let _sa_guard = if target_is_super_admin && user.status == AccountStatus::Active {
+                let guard = self.super_admin_lock.lock().await;
+                self.ensure_not_last_active_super_admin().await?;
+                Some(guard)
+            } else {
+                None
+            };
 
-        validate_user_memberships_for_account_delete(&self.organisation_repo, target_id).await?;
-        let deleted = self.user_repo.delete(target_id).await?;
+            validate_user_memberships_for_account_delete(&self.organisation_repo, target_id)
+                .await?;
+            self.user_repo.delete(target_id).await?
+        };
         if !deleted {
             return Err(AppError::not_found("USER_NOT_FOUND", "User not found"));
         }
@@ -511,21 +539,29 @@ impl UserService {
             .await?;
 
         let new_has_super_admin = new_roles.iter().any(|r| r.name == ROLE_SUPER_ADMIN);
-        if target_was_super_admin && !new_has_super_admin && user.status == AccountStatus::Active {
-            self.ensure_not_last_active_super_admin().await?;
-        }
-
         let previous_roles = self.role_repo.find_by_ids(&user.roles).await?;
         let mut previous_role_names: Vec<String> =
             previous_roles.into_iter().map(|r| r.name).collect();
         previous_role_names.sort();
 
         let new_role_ids: Vec<ObjectId> = new_roles.iter().map(|r| r.id).collect();
-        let updated = self
-            .user_repo
-            .update_roles(target_id, &new_role_ids, BsonDateTime::now())
-            .await?
-            .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
+        let updated = {
+            let _sa_guard = if target_was_super_admin
+                && !new_has_super_admin
+                && user.status == AccountStatus::Active
+            {
+                let guard = self.super_admin_lock.lock().await;
+                self.ensure_not_last_active_super_admin().await?;
+                Some(guard)
+            } else {
+                None
+            };
+
+            self.user_repo
+                .update_roles(target_id, &new_role_ids, BsonDateTime::now())
+                .await?
+                .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?
+        };
 
         // Immediately invalidate permission cache and revoke refresh tokens for security-sensitive changes.
         self.permission_cache.invalidate_user(updated.id).await;

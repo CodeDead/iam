@@ -645,4 +645,57 @@ describe('API Token Refresh Concurrency & Session Expiry Handling', () => {
       Object.defineProperty(navigator, 'locks', { configurable: true, value: originalLocks });
     }
   });
+
+  it('ignores stale AUTH_REFRESHED, AUTH_LOGGED_OUT, and AUTH_REFRESH_FAILED broadcasts sent prior to establishAuthSession', () => {
+    const channels = [];
+    class FakeBroadcastChannel {
+      constructor(name) {
+        this.name = name;
+        this.onmessage = null;
+        channels.push(this);
+      }
+      postMessage(data) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name && typeof ch.onmessage === 'function') {
+            ch.onmessage({ data });
+          }
+        }
+      }
+      close() {}
+    }
+
+    const originalBC = globalThis.BroadcastChannel;
+    globalThis.BroadcastChannel = FakeBroadcastChannel;
+    resetCrossTabSyncState();
+    const onRefreshed = vi.fn();
+    const onExpired = vi.fn();
+    const onLoggedOut = vi.fn();
+
+    try {
+      setSessionCallbacks({ onRefreshed, onExpired, onLoggedOut });
+      const sentBeforeLogin = Date.now() - 500;
+      establishAuthSession({ accessToken: 'brand-new-session', csrfToken: 'brand-new-csrf' });
+
+      const otherTab = new FakeBroadcastChannel('codedead-iam-auth-sync');
+      otherTab.postMessage({
+        type: 'AUTH_REFRESHED',
+        sentAt: sentBeforeLogin,
+        payload: {
+          access_token: 'old-tab-token',
+          csrf_token: 'old-csrf',
+          user: { id: 'old-user', email: 'old@example.com', roles: [] },
+          permissions: [],
+        },
+      });
+      otherTab.postMessage({ type: 'AUTH_REFRESH_FAILED', sentAt: sentBeforeLogin });
+      otherTab.postMessage({ type: 'AUTH_LOGGED_OUT', sentAt: sentBeforeLogin });
+
+      expect(getAccessToken()).toBe('brand-new-session');
+      expect(onRefreshed).not.toHaveBeenCalled();
+      expect(onExpired).not.toHaveBeenCalled();
+      expect(onLoggedOut).not.toHaveBeenCalled();
+    } finally {
+      globalThis.BroadcastChannel = originalBC;
+    }
+  });
 });

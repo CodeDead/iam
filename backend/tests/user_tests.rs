@@ -439,3 +439,79 @@ async fn user_crud_authorization_disabled_account_and_privilege_escalation_rules
     .await;
     assert_eq!(mod_me_after.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[actix_web::test]
+async fn user_create_checks_default_user_role_permissions_against_actor() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let (sa_token, _) = login_as!(app, "superadmin@test.local", "SuperAdmin123!");
+
+    // Create a custom role with ONLY `users.create` (lacking `profile.*` permissions held by default `User` role)
+    let users_create_perm = state
+        .permission_repo
+        .find_by_name("users.create")
+        .await
+        .unwrap()
+        .unwrap();
+    let create_role_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "LimitedCreator",
+                "description": "Can only create users",
+                "permission_ids": [users_create_perm.id.to_hex()]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_role_resp.status(), StatusCode::CREATED);
+    let creator_role_id = test::read_body_json::<Value, _>(create_role_resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_actor = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "first_name": "Limited",
+                "last_name": "Creator",
+                "email": "limited-creator@test.local",
+                "password": "StrongPassword123!",
+                "role_ids": [creator_role_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_actor.status(), StatusCode::CREATED);
+
+    let (creator_token, _) = login_as!(app, "limited-creator@test.local", "StrongPassword123!");
+
+    // Attempting to create a user with omitted role_ids (which assigns ROLE_USER containing
+    // permissions the actor does not hold) must be blocked with 403 PRIVILEGE_ESCALATION_DENIED.
+    let escalate_default = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {creator_token}")))
+            .set_json(json!({
+                "first_name": "New",
+                "last_name": "Target",
+                "email": "new-target@test.local",
+                "password": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(escalate_default.status(), StatusCode::FORBIDDEN);
+    let err_body: Value = test::read_body_json(escalate_default).await;
+    assert_eq!(err_body["error"]["code"], "PRIVILEGE_ESCALATION_DENIED");
+}

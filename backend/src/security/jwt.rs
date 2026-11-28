@@ -20,6 +20,8 @@ pub struct AccessTokenClaims {
     pub jti: String,
     pub token_type: String,
     pub tv: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 #[derive(Clone)]
@@ -49,6 +51,24 @@ impl JwtService {
         user_id: ObjectId,
         token_version: u64,
     ) -> Result<(String, DateTime<Utc>), AppError> {
+        self.generate_access_token_internal(user_id, token_version, None)
+    }
+
+    pub fn generate_access_token_for_session(
+        &self,
+        user_id: ObjectId,
+        token_version: u64,
+        session_family_id: &str,
+    ) -> Result<(String, DateTime<Utc>), AppError> {
+        self.generate_access_token_internal(user_id, token_version, Some(session_family_id))
+    }
+
+    fn generate_access_token_internal(
+        &self,
+        user_id: ObjectId,
+        token_version: u64,
+        session_family_id: Option<&str>,
+    ) -> Result<(String, DateTime<Utc>), AppError> {
         let now = Utc::now();
         let expires_at = now + Duration::seconds(self.access_token_ttl);
 
@@ -67,6 +87,7 @@ impl JwtService {
             jti: Uuid::new_v4().to_string(),
             token_type: ACCESS_TOKEN_TYPE.to_string(),
             tv: token_version,
+            sid: session_family_id.map(ToString::to_string),
         };
 
         let header = Header::new(Algorithm::EdDSA);

@@ -21,10 +21,13 @@ RUN node .yarn/releases/yarn-4.19.0.cjs build && node -e ' \
   const raw = (process.env.VITE_API_BASE_URL || "").trim(); \
   let extra = ""; \
   if (raw) { \
-    if (/[\r\n\t\s]/.test(raw)) { \
+    if (/[\x00-\x1f\x7f\s]/.test(raw)) { \
       throw new Error("VITE_API_BASE_URL must not contain whitespace or control characters"); \
     } else if (/^https?:\/\//i.test(raw)) { \
       const parsed = new URL(raw); \
+      if (parsed.username || parsed.password) { \
+        throw new Error("VITE_API_BASE_URL must not contain embedded credentials"); \
+      } \
       extra = " " + parsed.origin; \
     } else if (!raw.startsWith("/") || raw.startsWith("//")) { \
       throw new Error("VITE_API_BASE_URL must be an http(s):// URL or a root-relative path starting with a single /"); \
