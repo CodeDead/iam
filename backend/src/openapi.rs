@@ -83,6 +83,7 @@ impl Modify for BearerSecurityAddon {
         auth_ctrl::login,
         auth_ctrl::refresh,
         auth_ctrl::logout,
+        auth_ctrl::logout_all,
         auth_ctrl::me,
         dashboard_ctrl::get_dashboard_stats,
         user_ctrl::list_users,

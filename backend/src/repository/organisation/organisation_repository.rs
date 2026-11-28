@@ -49,6 +49,11 @@ pub trait OrganisationRepository: Send + Sync {
     ) -> Result<(Vec<Organisation>, u64), AppError>;
     async fn update(&self, organisation: &Organisation) -> Result<Organisation, AppError>;
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError>;
+    async fn delete_if_version(
+        &self,
+        id: ObjectId,
+        expected_version: u64,
+    ) -> Result<bool, AppError>;
     async fn remove_member_from_all_organisations(&self, user_id: ObjectId)
     -> Result<(), AppError>;
     async fn count_all(&self) -> Result<u64, AppError>;
@@ -171,6 +176,30 @@ impl OrganisationRepository for MongoOrganisationRepository {
 
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
         let res = self.collection.delete_one(doc! { "_id": id }).await?;
+        Ok(res.deleted_count > 0)
+    }
+
+    async fn delete_if_version(
+        &self,
+        id: ObjectId,
+        expected_version: u64,
+    ) -> Result<bool, AppError> {
+        let expected_i64 = i64::try_from(expected_version).unwrap_or(i64::MAX);
+        let filter = if expected_version == 0 {
+            doc! {
+                "_id": id,
+                "$or": [
+                    { "version": expected_i64 },
+                    { "version": { "$exists": false } }
+                ]
+            }
+        } else {
+            doc! {
+                "_id": id,
+                "version": expected_i64
+            }
+        };
+        let res = self.collection.delete_one(filter).await?;
         Ok(res.deleted_count > 0)
     }
 

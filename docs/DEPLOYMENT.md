@@ -75,29 +75,35 @@ FRONTEND_URL=https://admin.example.com
 ALLOWED_ORIGINS=https://admin.example.com
 # Optional: allowlist specific WebView / desktop origins for JSON-body refresh tokens
 ALLOWED_BODY_TOKEN_ORIGINS=
-ALLOW_BODY_REFRESH_TOKENS=true
+# Disabled by default in production; set to true only if non-browser/desktop/WebView clients are used
+ALLOW_BODY_REFRESH_TOKENS=false
 REJECT_BROWSER_ORIGIN_FOR_BODY_TOKENS=true
+ARGON2_MAX_CONCURRENCY=4
+AUTH_MAX_FAILED_LOGIN_ATTEMPTS=5
+AUTH_ACCOUNT_LOCKOUT_SECONDS=900
 COOKIE_SECURE=true
 COOKIE_SAME_SITE=Lax
 COOKIE_DOMAIN=.example.com
 ```
 
 Notes:
-- Wildcard (`*`) and `null` CORS origins are forbidden by startup validation when credentials are enabled. Setting `FRONTEND_URL` automatically replaces the dev `http://localhost:5173` default origin unless `ALLOWED_ORIGINS` overrides it.
+- Wildcard (`*`) and `null` CORS origins are forbidden by startup validation, and production rejects `http://` in `FRONTEND_URL`, `ALLOWED_ORIGINS`, and non-loopback `ALLOWED_BODY_TOKEN_ORIGINS`. Setting `FRONTEND_URL` automatically replaces the dev `http://localhost:5173` default origin unless `ALLOWED_ORIGINS` overrides it.
 - `COOKIE_SAME_SITE` is validated at startup (`Lax`, `Strict`, or `None`); if frontend and API live on different top-level domains, set `COOKIE_SAME_SITE=None` with `COOKIE_SECURE=true` (`SameSite=None` with `COOKIE_SECURE=false` is rejected).
-- Web refresh tokens are stored in `HttpOnly; Secure` cookies scoped to `/api/v1/auth` and protected against CSRF via double-submit (`csrf_token` cookie + `X-CSRF-Token` header). Non-browser/desktop clients can opt into JSON-body refresh tokens via `X-Auth-Transport: body` (when `ALLOW_BODY_REFRESH_TOKENS=true`), while WebView JS clients must list their explicit origin(s) in `ALLOWED_BODY_TOKEN_ORIGINS` (e.g., `tauri://localhost,http://tauri.localhost`). Set `ALLOW_BODY_REFRESH_TOKENS=false` if your deployment serves only the browser UI.
+- Web refresh tokens are stored in `HttpOnly; Secure` cookies scoped to `/api/v1/auth` and protected against CSRF via **session-bound** double-submit validation (`csrf_token` cookie + `X-CSRF-Token` header verified against the token's server-stored `csrf_token_hash`). Non-browser/desktop clients can opt into JSON-body refresh tokens via `X-Auth-Transport: body` (when `ALLOW_BODY_REFRESH_TOKENS=true`), while WebView JS clients must list their explicit origin(s) in `ALLOWED_BODY_TOKEN_ORIGINS` (e.g., `tauri://localhost,http://tauri.localhost`). Keep `ALLOW_BODY_REFRESH_TOKENS=false` if your deployment serves only the browser UI.
 
 ---
 
 ## 5. Rate Limiting & Reverse Proxy Headers
 
-Configure the reverse proxy to forward `CF-Connecting-IP` (when behind Cloudflare / `cloudflared`) or overwrite `X-Forwarded-For` / `X-Real-IP` safely from trusted proxies only, and tune rate limits (`TRUST_PROXY_HEADERS=true` checks `CF-Connecting-IP` first, then `X-Forwarded-For` / `X-Real-IP`):
+Configure the reverse proxy to append/overwrite `X-Forwarded-For` / `X-Real-IP` safely from trusted proxies only, narrow `TRUSTED_PROXY_CIDRS` to your reverse proxy subnet, and enable `TRUST_CF_CONNECTING_IP=true` **only** when Cloudflare Tunnel or origin firewalling guarantees clients cannot connect directly to your reverse proxy (preventing `CF-Connecting-IP` spoofing):
 
 ```env
 RATE_LIMIT_ENABLED=true
 RATE_LIMIT_AUTH_PER_MINUTE=20
 RATE_LIMIT_API_PER_MINUTE=300
 TRUST_PROXY_HEADERS=true
+TRUST_CF_CONNECTING_IP=false
+TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
 ```
 
 For horizontally scaled multi-replica backend deployments, place an edge/gateway rate limiter (Envoy, Kong, Cloudflare, or Redis-backed rate limiting) in front of the API pods.

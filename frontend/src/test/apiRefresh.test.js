@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   apiClient,
+  broadcastAuthLoggedOut,
   clearAuthTokens,
   getAccessToken,
   performTokenRefresh,
@@ -10,6 +11,7 @@ import {
   setSessionCallbacks,
 } from '../services/api';
 import { extractApiError } from '../utils/errors';
+import { groupPermissionsByResource } from '../utils/formatters';
 
 describe('API Token Refresh Concurrency & Session Expiry Handling', () => {
   beforeEach(() => {
@@ -368,5 +370,68 @@ describe('API Token Refresh Concurrency & Session Expiry Handling', () => {
       globalThis.BroadcastChannel = originalBC;
       Object.defineProperty(navigator, 'locks', { configurable: true, value: originalLocks });
     }
+  });
+
+  it('aborts applying a late refresh response if logout occurred while refresh was in flight', async () => {
+    const onRefreshed = vi.fn();
+    const onExpired = vi.fn();
+    setAuthTokens({ accessToken: 'old-token', csrfToken: 'csrf-1' });
+    setSessionCallbacks({ onRefreshed, onExpired });
+
+    let resolveRefresh;
+    vi.spyOn(refreshClient, 'post').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRefresh = resolve;
+        })
+    );
+
+    const pendingRefresh = performTokenRefresh();
+
+    // User clicks Log Out while /auth/refresh is still in flight
+    clearAuthTokens();
+    broadcastAuthLoggedOut();
+
+    resolveRefresh({
+      data: {
+        success: true,
+        data: {
+          access_token: 'resurrected-token',
+          csrf_token: 'csrf-2',
+          user: { id: 'u1', email: 'a@b.com', roles: [] },
+          permissions: ['users.read'],
+        },
+      },
+    });
+
+    await expect(pendingRefresh).rejects.toThrow(/signed out/i);
+    expect(getAccessToken()).toBeNull();
+    expect(onRefreshed).not.toHaveBeenCalled();
+  });
+
+  it('does not clear tokens or log out on transient 503/network errors during refresh', async () => {
+    const onExpired = vi.fn();
+    setAuthTokens({ accessToken: 'still-valid-token', csrfToken: 'csrf-1' });
+    setSessionCallbacks({ onRefreshed: null, onExpired });
+
+    const transientErr = new Error('Service Unavailable');
+    transientErr.response = { status: 503 };
+    vi.spyOn(refreshClient, 'post').mockRejectedValue(transientErr);
+
+    await expect(performTokenRefresh()).rejects.toThrow('Service Unavailable');
+
+    expect(getAccessToken()).toBe('still-valid-token');
+    expect(onExpired).not.toHaveBeenCalled();
+  });
+
+  it('safely groups permissions whose resource matches Object.prototype property names', () => {
+    const grouped = groupPermissionsByResource([
+      { id: '1', resource: 'constructor', action: 'read' },
+      { id: '2', resource: 'toString', action: 'write' },
+    ]);
+    expect(grouped).toEqual([
+      { resource: 'constructor', items: [{ id: '1', resource: 'constructor', action: 'read' }] },
+      { resource: 'toString', items: [{ id: '2', resource: 'toString', action: 'write' }] },
+    ]);
   });
 });

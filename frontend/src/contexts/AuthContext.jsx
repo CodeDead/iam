@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { modals } from '@mantine/modals';
 import { authService } from '../services/authService';
 import {
   broadcastAuthLoggedOut,
@@ -14,14 +15,22 @@ const AuthProvider = ({ children, initialSession = null, skipRestore = false }) 
   const shouldRestoreOnMount = !initialSession && !skipRestore && Boolean(getCsrfToken());
   const [isLoading, setIsLoading] = useState(shouldRestoreOnMount);
   const [wasLoggedOut, setWasLoggedOut] = useState(false);
+  const prevUserIdRef = useRef(initialSession?.user?.id || null);
 
   const applySession = useCallback((sessionData) => {
+    const nextUser = sessionData?.user || null;
+    if (prevUserIdRef.current && nextUser?.id && prevUserIdRef.current !== nextUser.id) {
+      modals.closeAll();
+    }
+    prevUserIdRef.current = nextUser?.id || null;
     setWasLoggedOut(false);
-    setUser(sessionData?.user || null);
+    setUser(nextUser);
     setPermissions(sessionData?.permissions || []);
   }, []);
 
   const clearSession = useCallback(() => {
+    modals.closeAll();
+    prevUserIdRef.current = null;
     clearAuthTokens();
     setUser(null);
     setPermissions([]);
@@ -31,9 +40,13 @@ const AuthProvider = ({ children, initialSession = null, skipRestore = false }) 
     setSessionCallbacks({
       onRefreshed: (data) => applySession(data),
       onExpired: () => clearSession(),
+      onLoggedOut: () => {
+        setWasLoggedOut(true);
+        clearSession();
+      },
     });
     return () => {
-      setSessionCallbacks({ onRefreshed: null, onExpired: null });
+      setSessionCallbacks({ onRefreshed: null, onExpired: null, onLoggedOut: null });
     };
   }, [applySession, clearSession]);
 
@@ -77,7 +90,9 @@ const AuthProvider = ({ children, initialSession = null, skipRestore = false }) 
   const register = useCallback(
     async (payload) => {
       const data = await authService.register(payload);
-      applySession(data);
+      if (data?.access_token) {
+        applySession(data);
+      }
       return data;
     },
     [applySession]
@@ -92,6 +107,16 @@ const AuthProvider = ({ children, initialSession = null, skipRestore = false }) 
   const logout = useCallback(async () => {
     try {
       await authService.logout();
+    } catch {
+      // Always clear local session and allow redirect even if the logout request fails.
+    } finally {
+      endSession();
+    }
+  }, [endSession]);
+
+  const logoutAll = useCallback(async () => {
+    try {
+      await authService.logoutAll();
     } finally {
       endSession();
     }
@@ -113,6 +138,7 @@ const AuthProvider = ({ children, initialSession = null, skipRestore = false }) 
       login,
       register,
       logout,
+      logoutAll,
       endSession,
       refreshProfile,
       updateUser: setUser,
@@ -125,6 +151,7 @@ const AuthProvider = ({ children, initialSession = null, skipRestore = false }) 
       login,
       register,
       logout,
+      logoutAll,
       endSession,
       refreshProfile,
     ]

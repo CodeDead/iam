@@ -1,7 +1,7 @@
 import {
   apiClient,
   broadcastAuthRefreshed,
-  clearAuthTokens,
+  coordinateLogout,
   performTokenRefresh,
   setAuthTokens,
 } from './api';
@@ -32,11 +32,11 @@ export const authService = {
   },
 
   async logout() {
-    try {
-      await apiClient.post('/auth/logout');
-    } finally {
-      clearAuthTokens();
-    }
+    return coordinateLogout(() => apiClient.post('/auth/logout'));
+  },
+
+  async logoutAll() {
+    return coordinateLogout(() => apiClient.post('/auth/logout-all'));
   },
 
   async me() {

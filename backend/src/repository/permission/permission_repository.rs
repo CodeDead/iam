@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
-    bson::{Document, doc, oid::ObjectId},
-    options::FindOptions,
+    bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
+    options::{FindOneAndUpdateOptions, FindOptions, ReturnDocument},
 };
 
 use crate::{
@@ -32,6 +32,15 @@ pub trait PermissionRepository: Send + Sync {
     async fn find_all(&self, filter: &PermissionFilter)
     -> Result<(Vec<Permission>, u64), AppError>;
     async fn update(&self, permission: &Permission) -> Result<Permission, AppError>;
+    async fn update_fields(
+        &self,
+        id: ObjectId,
+        name: &str,
+        resource: &str,
+        action: &str,
+        description: &str,
+        now: BsonDateTime,
+    ) -> Result<Option<Permission>, AppError>;
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError>;
     async fn count_all(&self) -> Result<u64, AppError>;
     async fn count_by_system(&self, is_system: bool) -> Result<u64, AppError>;
@@ -123,10 +132,48 @@ impl PermissionRepository for MongoPermissionRepository {
     }
 
     async fn update(&self, permission: &Permission) -> Result<Permission, AppError> {
-        self.collection
+        let res = self
+            .collection
             .replace_one(doc! { "_id": permission.id }, permission)
             .await?;
+        if res.matched_count == 0 {
+            return Err(AppError::not_found(
+                "PERMISSION_NOT_FOUND",
+                "Permission not found",
+            ));
+        }
         Ok(permission.clone())
+    }
+
+    async fn update_fields(
+        &self,
+        id: ObjectId,
+        name: &str,
+        resource: &str,
+        action: &str,
+        description: &str,
+        now: BsonDateTime,
+    ) -> Result<Option<Permission>, AppError> {
+        let options = FindOneAndUpdateOptions::builder()
+            .return_document(ReturnDocument::After)
+            .build();
+        let updated = self
+            .collection
+            .find_one_and_update(
+                doc! { "_id": id, "is_system": false },
+                doc! {
+                    "$set": {
+                        "name": name,
+                        "resource": resource,
+                        "action": action,
+                        "description": description,
+                        "updated_at": now,
+                    }
+                },
+            )
+            .with_options(options)
+            .await?;
+        Ok(updated)
     }
 
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {

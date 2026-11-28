@@ -8,6 +8,7 @@ use actix_web::{
     web,
 };
 use futures_util::StreamExt;
+use mongodb::bson::DateTime as BsonDateTime;
 
 use crate::{
     app::AppState,
@@ -16,7 +17,10 @@ use crate::{
         responses::{ApiResponse, EmptyData, ErrorResponse},
     },
     config::{Settings, settings::CookieSettings},
-    middleware::{AuthenticatedUser, extract_client_ip, validate_csrf_double_submit},
+    middleware::{
+        AuthenticatedUser, CSRF_HEADER_NAME, ProxyTrustConfig, extract_client_ip,
+        validate_csrf_double_submit,
+    },
     repository::auth::dao::refresh_token::RefreshTokenTransport,
     web::dto::auth::{
         AuthTokenResponse, LoginRequest, MeResponse, RefreshTokenRequest, RegisterRequest,
@@ -129,7 +133,7 @@ pub async fn register(
         enforce_body_transport_policy(&req, &state.settings, true)?;
     }
 
-    let (user_agent, ip) = extract_client_meta(&req, state.settings.rate_limit.trust_proxy_headers);
+    let (user_agent, ip) = extract_client_meta(&req, &state.proxy_trust);
     let session = state
         .auth_service
         .register(body.into_inner(), transport, user_agent, ip)
@@ -181,7 +185,7 @@ pub async fn login(
         enforce_body_transport_policy(&req, &state.settings, true)?;
     }
 
-    let (user_agent, ip) = extract_client_meta(&req, state.settings.rate_limit.trust_proxy_headers);
+    let (user_agent, ip) = extract_client_meta(&req, &state.proxy_trust);
     let session = state
         .auth_service
         .login(body.into_inner(), transport, user_agent, ip)
@@ -243,7 +247,7 @@ pub async fn refresh(
         ));
     }
 
-    let (user_agent, ip) = extract_client_meta(&req, state.settings.rate_limit.trust_proxy_headers);
+    let (user_agent, ip) = extract_client_meta(&req, &state.proxy_trust);
 
     let session = if let Some(raw_refresh) = body_token {
         if header_transport == Some(RefreshTokenTransport::Cookie) {
@@ -255,7 +259,13 @@ pub async fn refresh(
         enforce_body_transport_policy(&req, &state.settings, true)?;
         state
             .auth_service
-            .refresh(&raw_refresh, RefreshTokenTransport::Body, user_agent, ip)
+            .refresh(
+                &raw_refresh,
+                RefreshTokenTransport::Body,
+                None,
+                user_agent,
+                ip,
+            )
             .await?
     } else if let Some(raw_refresh) = cookie_token {
         if header_transport == Some(RefreshTokenTransport::Body) {
@@ -264,10 +274,18 @@ pub async fn refresh(
                 "Cookie-authenticated sessions cannot switch to JSON-body refresh tokens",
             ));
         }
+        validate_cookie_origin_if_present(&req, &state.settings)?;
         validate_csrf_double_submit(&req, &state.settings.cookie)?;
+        let presented_csrf = extract_csrf_header(&req);
         state
             .auth_service
-            .refresh(&raw_refresh, RefreshTokenTransport::Cookie, user_agent, ip)
+            .refresh(
+                &raw_refresh,
+                RefreshTokenTransport::Cookie,
+                presented_csrf.as_deref(),
+                user_agent,
+                ip,
+            )
             .await?
     } else {
         return Err(AppError::unauthorized(
@@ -331,6 +349,7 @@ pub async fn logout(
         ));
     }
 
+    let access_token_jti = extract_valid_access_token_jti(&req, &state);
     let mut response = HttpResponse::Ok();
 
     if let Some(raw_refresh) = body_token {
@@ -343,7 +362,12 @@ pub async fn logout(
         enforce_body_transport_policy(&req, &state.settings, false)?;
         state
             .auth_service
-            .logout(Some(&raw_refresh), Some(RefreshTokenTransport::Body))
+            .logout(
+                Some(&raw_refresh),
+                Some(RefreshTokenTransport::Body),
+                None,
+                access_token_jti,
+            )
             .await?;
     } else if let Some(raw_refresh) = cookie_token {
         if header_transport == Some(RefreshTokenTransport::Body) {
@@ -352,23 +376,69 @@ pub async fn logout(
                 "Cookie-authenticated sessions cannot use body transport for logout",
             ));
         }
+        validate_cookie_origin_if_present(&req, &state.settings)?;
         validate_csrf_double_submit(&req, &state.settings.cookie)?;
+        let presented_csrf = extract_csrf_header(&req);
         state
             .auth_service
-            .logout(Some(&raw_refresh), Some(RefreshTokenTransport::Cookie))
+            .logout(
+                Some(&raw_refresh),
+                Some(RefreshTokenTransport::Cookie),
+                presented_csrf.as_deref(),
+                access_token_jti,
+            )
+            .await?;
+        clear_auth_cookies(&mut response, &state.settings.cookie);
+    } else if header_transport != Some(RefreshTokenTransport::Body) {
+        validate_cookie_origin_if_present(&req, &state.settings)?;
+        if is_untrusted_fetch_site(&req) && !has_allowed_origin(&req, &state.settings) {
+            return Err(AppError::forbidden(
+                "CSRF_VALIDATION_FAILED",
+                "Cross-site logout requests are not permitted",
+            ));
+        }
+        state
+            .auth_service
+            .logout(None, None, None, access_token_jti)
             .await?;
         clear_auth_cookies(&mut response, &state.settings.cookie);
     } else {
-        state.auth_service.logout(None, None).await?;
-        if header_transport != Some(RefreshTokenTransport::Body) {
-            clear_auth_cookies(&mut response, &state.settings.cookie);
-        }
+        state
+            .auth_service
+            .logout(None, None, None, access_token_jti)
+            .await?;
     }
 
     Ok(response.json(ApiResponse {
         success: true,
         data: EmptyData {},
         message: "Signed out successfully".to_string(),
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/logout-all",
+    tag = "Authentication",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "All active sessions revoked", body = ApiResponse<EmptyData>),
+        (status = 401, description = "Unauthenticated")
+    )
+)]
+pub async fn logout_all(
+    actor: AuthenticatedUser,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, AppError> {
+    state.auth_service.logout_all(&actor).await?;
+
+    let mut response = HttpResponse::Ok();
+    clear_auth_cookies(&mut response, &state.settings.cookie);
+
+    Ok(response.json(ApiResponse {
+        success: true,
+        data: EmptyData {},
+        message: "All active sessions have been revoked".to_string(),
     }))
 }
 
@@ -501,21 +571,97 @@ fn enforce_body_transport_policy(
     Ok(())
 }
 
+fn extract_csrf_header(req: &HttpRequest) -> Option<String> {
+    req.headers()
+        .get(CSRF_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string)
+}
+
+fn extract_valid_access_token_jti(
+    req: &HttpRequest,
+    state: &AppState,
+) -> Option<(String, BsonDateTime)> {
+    let header_value = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
+    let mut parts = header_value.splitn(2, ' ');
+    let scheme = parts.next().unwrap_or_default();
+    let token = parts.next().unwrap_or_default().trim();
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+        return None;
+    }
+    let claims = state.jwt_service.verify_access_token(token).ok()?;
+    let exp_secs = i64::try_from(claims.exp).ok()?;
+    let expires_at = BsonDateTime::from_millis(exp_secs.saturating_mul(1_000));
+    Some((claims.jti, expires_at))
+}
+
+fn has_allowed_origin(req: &HttpRequest, settings: &Settings) -> bool {
+    let mut origins = req.headers().get_all(header::ORIGIN);
+    let Some(origin_header) = origins.next() else {
+        return false;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Ok(raw_origin) = origin_header.to_str() else {
+        return false;
+    };
+    let origin = normalize_origin(raw_origin);
+    if !settings.server.allowed_origins.is_empty() {
+        settings
+            .server
+            .allowed_origins
+            .iter()
+            .any(|allowed| normalize_origin(allowed) == origin)
+    } else {
+        normalize_origin(&settings.server.frontend_url) == origin
+    }
+}
+
+fn is_untrusted_fetch_site(req: &HttpRequest) -> bool {
+    req.headers().get_all("sec-fetch-site").any(|v| {
+        v.to_str().is_ok_and(|s| {
+            let normalized = s.trim();
+            normalized.eq_ignore_ascii_case("cross-site")
+                || normalized.eq_ignore_ascii_case("same-site")
+        })
+    })
+}
+
+fn validate_cookie_origin_if_present(
+    req: &HttpRequest,
+    settings: &Settings,
+) -> Result<(), AppError> {
+    if req.headers().contains_key(header::ORIGIN) && !has_allowed_origin(req, settings) {
+        return Err(AppError::forbidden(
+            "CSRF_VALIDATION_FAILED",
+            "Request origin is not permitted for cookie authentication",
+        ));
+    }
+    Ok(())
+}
+
 fn extract_client_meta(
     req: &HttpRequest,
-    trust_proxy_headers: bool,
+    proxy_trust: &ProxyTrustConfig,
 ) -> (Option<String>, Option<String>) {
     let user_agent = req
         .headers()
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.chars().take(256).collect());
-    let ip = extract_client_ip(req, trust_proxy_headers);
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+    let ip = extract_client_ip(req, proxy_trust);
     (user_agent, ip)
 }
 
 fn parse_same_site(value: &str) -> SameSite {
-    match value.to_ascii_lowercase().as_str() {
+    match value.trim().to_ascii_lowercase().as_str() {
         "strict" => SameSite::Strict,
         "none" => SameSite::None,
         _ => SameSite::Lax,

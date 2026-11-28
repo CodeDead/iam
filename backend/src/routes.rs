@@ -32,6 +32,8 @@ pub fn configure_routes(
     }
 
     let api_scope = web::scope("/api/v1").wrap(api_limiter);
+    let profile_sensitive_limiter = auth_limiter.clone();
+    let org_invite_limiter = auth_limiter.clone();
 
     cfg.service(
         api_scope
@@ -43,6 +45,11 @@ pub fn configure_routes(
                     .service(web::resource("/login").route(web::post().to(auth_ctrl::login)))
                     .service(web::resource("/refresh").route(web::post().to(auth_ctrl::refresh)))
                     .service(web::resource("/logout").route(web::post().to(auth_ctrl::logout)))
+                    .service(
+                        web::resource("/logout-all")
+                            .wrap(JwtAuthMiddleware)
+                            .route(web::post().to(auth_ctrl::logout_all)),
+                    )
                     .service(
                         web::resource("/me")
                             .wrap(JwtAuthMiddleware)
@@ -72,12 +79,14 @@ pub fn configure_routes(
                     .service(
                         web::resource("")
                             .guard(guard::Delete())
+                            .wrap(profile_sensitive_limiter.clone())
                             .wrap(require_permission("profile.delete"))
                             .to(profile_ctrl::delete_account),
                     )
                     .service(
                         web::resource("/password")
                             .guard(guard::Patch())
+                            .wrap(profile_sensitive_limiter)
                             .wrap(require_permission("profile.update"))
                             .to(profile_ctrl::change_password),
                     ),
@@ -292,6 +301,7 @@ pub fn configure_routes(
                     .service(
                         web::resource("/{id}/members")
                             .guard(guard::Post())
+                            .wrap(org_invite_limiter)
                             .to(org_ctrl::add_organisation_member),
                     )
                     .service(

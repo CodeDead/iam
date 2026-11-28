@@ -8,7 +8,9 @@ const STATUS_META = {
 };
 
 const StatusBadge = ({ status }) => {
-  const meta = STATUS_META[status] || { color: 'gray', label: status || 'Unknown' };
+  const meta = Object.hasOwn(STATUS_META, status)
+    ? STATUS_META[status]
+    : { color: 'gray', label: status || 'Unknown' };
   return (
     <Badge color={meta.color} variant="light" radius="sm">
       {meta.label}

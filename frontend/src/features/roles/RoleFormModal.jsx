@@ -36,10 +36,19 @@ const RoleFormModal = ({ opened, onClose, role, allPermissions = [], onSaved, on
         }
         await roleService.update(role.id, updatePayload);
         updatedRoleDetails = true;
-        await roleService.updatePermissions(role.id, selectedPermissionIds);
+        const initialPermSet = new Set(role.permission_ids || []);
+        const permissionsChanged =
+          allPermissions.length > 0 &&
+          (selectedPermissionIds.length !== initialPermSet.size ||
+            selectedPermissionIds.some((id) => !initialPermSet.has(id)));
+        if (permissionsChanged) {
+          await roleService.updatePermissions(role.id, selectedPermissionIds);
+        }
         notifications.show({
           title: 'Role updated',
-          message: `Role "${role.name}" and its permissions were saved.`,
+          message: permissionsChanged
+            ? `Role "${role.name}" and its permissions were saved.`
+            : `Role "${role.name}" was saved.`,
           color: 'green',
         });
       } else {

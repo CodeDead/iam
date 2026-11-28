@@ -1,0 +1,41 @@
+.category {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.categoryLabel {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--mantine-color-dimmed);
+  padding: 0 var(--mantine-spacing-sm) 4px;
+  user-select: none;
+}
+
+.navLink {
+  border-radius: var(--mantine-radius-md);
+  text-align: left;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.navLink[data-active] .navLabel {
+  font-weight: 600;
+}
+
+.groupLink[data-has-active] .navLabel {
+  font-weight: 600;
+}
+
+.children {
+  margin-top: 2px;
+  margin-inline-start: 18px;
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--mantine-color-default-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}

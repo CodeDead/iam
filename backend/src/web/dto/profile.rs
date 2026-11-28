@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::Deserialize;
 use utoipa::ToSchema;
 use validator::Validate;
@@ -7,7 +9,7 @@ use crate::{
     web::dto::users::UserProfileUpdateDto,
 };
 
-#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+#[derive(Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateProfileRequest {
     #[validate(custom(function = "validate_name_trimmed"))]
@@ -16,10 +18,27 @@ pub struct UpdateProfileRequest {
     pub last_name: Option<String>,
     #[validate(email(message = "Must be a valid email address"))]
     pub email: Option<String>,
+    #[validate(length(min = 1, max = 128, message = "Current password is invalid"))]
+    pub current_password: Option<String>,
     pub profile: Option<UserProfileUpdateDto>,
 }
 
-#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+impl fmt::Debug for UpdateProfileRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateProfileRequest")
+            .field("first_name", &self.first_name)
+            .field("last_name", &self.last_name)
+            .field("email", &self.email)
+            .field(
+                "current_password",
+                &self.current_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChangePasswordRequest {
     #[validate(length(min = 1, max = 128, message = "Current password is required"))]
@@ -33,9 +52,27 @@ pub struct ChangePasswordRequest {
     pub new_password_confirmation: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+impl fmt::Debug for ChangePasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangePasswordRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .field("new_password_confirmation", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteAccountRequest {
     #[validate(length(min = 1, max = 128, message = "Current password is required"))]
     pub current_password: String,
+}
+
+impl fmt::Debug for DeleteAccountRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeleteAccountRequest")
+            .field("current_password", &"[REDACTED]")
+            .finish()
+    }
 }

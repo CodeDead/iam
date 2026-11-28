@@ -48,11 +48,24 @@ pub async fn update_profile(
     state: web::Data<AppState>,
     body: web::Json<UpdateProfileRequest>,
 ) -> Result<HttpResponse, AppError> {
-    let updated = state
+    let (updated, email_changed) = state
         .profile_service
         .update_profile(&actor, body.into_inner())
         .await?;
-    Ok(ApiResponse::ok(updated, "Profile updated successfully"))
+
+    let mut response = HttpResponse::Ok();
+    let message = if email_changed {
+        clear_auth_cookies(&mut response, &state.settings.cookie);
+        "Profile updated and email changed; existing sessions have been revoked"
+    } else {
+        "Profile updated successfully"
+    };
+
+    Ok(response.json(ApiResponse {
+        success: true,
+        data: updated,
+        message: message.to_string(),
+    }))
 }
 
 #[utoipa::path(
@@ -74,10 +87,16 @@ pub async fn change_password(
         .profile_service
         .change_password(&actor, body.into_inner())
         .await?;
-    Ok(ApiResponse::ok(
-        EmptyData {},
-        "Password changed successfully; all existing sessions have been revoked",
-    ))
+
+    let mut response = HttpResponse::Ok();
+    clear_auth_cookies(&mut response, &state.settings.cookie);
+
+    Ok(response.json(ApiResponse {
+        success: true,
+        data: EmptyData {},
+        message: "Password changed successfully; all existing sessions have been revoked"
+            .to_string(),
+    }))
 }
 
 #[utoipa::path(

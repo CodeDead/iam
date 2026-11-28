@@ -1,3 +1,5 @@
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -6,7 +8,10 @@ use validator::Validate;
 use crate::{
     common::{
         pagination::SortOrder,
-        validation::{validate_name_trimmed, validate_password_strength},
+        validation::{
+            validate_bio_chars, validate_name_trimmed, validate_no_control_chars,
+            validate_password_strength,
+        },
     },
     database::mongodb::bson_dt_to_chrono,
     repository::user::dao::user::{AccountStatus, User, UserProfileInfo},
@@ -53,7 +58,7 @@ impl UserResponse {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+#[derive(Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateUserRequest {
     #[validate(custom(function = "validate_name_trimmed"))]
@@ -75,6 +80,21 @@ pub struct CreateUserRequest {
     pub profile: Option<UserProfileUpdateDto>,
 }
 
+impl fmt::Debug for CreateUserRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateUserRequest")
+            .field("first_name", &self.first_name)
+            .field("last_name", &self.last_name)
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("email_verified", &self.email_verified)
+            .field("role_ids", &self.role_ids)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateUserRequest {
@@ -91,13 +111,25 @@ pub struct UpdateUserRequest {
 #[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UserProfileUpdateDto {
-    #[validate(length(max = 32, message = "Phone number must be at most 32 characters"))]
+    #[validate(
+        length(max = 32, message = "Phone number must be at most 32 characters"),
+        custom(function = "validate_no_control_chars")
+    )]
     pub phone: Option<String>,
-    #[validate(length(max = 100, message = "Job title must be at most 100 characters"))]
+    #[validate(
+        length(max = 100, message = "Job title must be at most 100 characters"),
+        custom(function = "validate_no_control_chars")
+    )]
     pub job_title: Option<String>,
-    #[validate(length(max = 100, message = "Department must be at most 100 characters"))]
+    #[validate(
+        length(max = 100, message = "Department must be at most 100 characters"),
+        custom(function = "validate_no_control_chars")
+    )]
     pub department: Option<String>,
-    #[validate(length(max = 500, message = "Bio must be at most 500 characters"))]
+    #[validate(
+        length(max = 500, message = "Bio must be at most 500 characters"),
+        custom(function = "validate_bio_chars")
+    )]
     pub bio: Option<String>,
 }
 

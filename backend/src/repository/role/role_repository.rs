@@ -3,7 +3,7 @@ use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    options::FindOptions,
+    options::{FindOneAndUpdateOptions, FindOptions, ReturnDocument},
 };
 
 use crate::{
@@ -31,6 +31,19 @@ pub trait RoleRepository: Send + Sync {
     async fn find_by_permission_id(&self, permission_id: ObjectId) -> Result<Vec<Role>, AppError>;
     async fn find_all(&self, filter: &RoleFilter) -> Result<(Vec<Role>, u64), AppError>;
     async fn update(&self, role: &Role) -> Result<Role, AppError>;
+    async fn update_metadata(
+        &self,
+        id: ObjectId,
+        name: Option<String>,
+        description: Option<String>,
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError>;
+    async fn update_permissions(
+        &self,
+        id: ObjectId,
+        permissions: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError>;
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError>;
     async fn remove_permission_from_all_roles(
         &self,
@@ -77,9 +90,14 @@ impl RoleRepository for MongoRoleRepository {
     }
 
     async fn find_by_permission_id(&self, permission_id: ObjectId) -> Result<Vec<Role>, AppError> {
+        let options = FindOptions::builder()
+            .sort(doc! { "name": 1 })
+            .limit(500)
+            .build();
         let cursor = self
             .collection
             .find(doc! { "permissions": permission_id })
+            .with_options(options)
             .await?;
         let roles: Vec<Role> = cursor.try_collect().await?;
         Ok(roles)
@@ -121,10 +139,64 @@ impl RoleRepository for MongoRoleRepository {
     }
 
     async fn update(&self, role: &Role) -> Result<Role, AppError> {
-        self.collection
+        let res = self
+            .collection
             .replace_one(doc! { "_id": role.id }, role)
             .await?;
+        if res.matched_count == 0 {
+            return Err(AppError::not_found("ROLE_NOT_FOUND", "Role not found"));
+        }
         Ok(role.clone())
+    }
+
+    async fn update_metadata(
+        &self,
+        id: ObjectId,
+        name: Option<String>,
+        description: Option<String>,
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError> {
+        let mut set_doc = doc! { "updated_at": now };
+        if let Some(name) = name {
+            set_doc.insert("name", name);
+        }
+        if let Some(description) = description {
+            set_doc.insert("description", description);
+        }
+        let options = FindOneAndUpdateOptions::builder()
+            .return_document(ReturnDocument::After)
+            .build();
+        let updated = self
+            .collection
+            .find_one_and_update(doc! { "_id": id }, doc! { "$set": set_doc })
+            .with_options(options)
+            .await?;
+        Ok(updated)
+    }
+
+    async fn update_permissions(
+        &self,
+        id: ObjectId,
+        permissions: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError> {
+        let options = FindOneAndUpdateOptions::builder()
+            .return_document(ReturnDocument::After)
+            .build();
+        let updated = self
+            .collection
+            .find_one_and_update(
+                doc! { "_id": id },
+                doc! {
+                    "$set": {
+                        "permissions": permissions,
+                        "updated_at": now,
+                    }
+                },
+            )
+            .with_options(options)
+            .await?;
+        Ok(updated)
     }
 
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {

@@ -8,6 +8,7 @@ use crate::{
         errors::AppError,
         validation::{normalize_email, validate_dto},
     },
+    config::Settings,
     database::seed::ROLE_SUPER_ADMIN,
     middleware::{AuthenticatedUser, PermissionCache},
     repository::{
@@ -37,6 +38,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct ProfileService {
+    settings: Arc<Settings>,
     user_repo: Arc<dyn UserRepository>,
     role_repo: Arc<dyn RoleRepository>,
     permission_repo: Arc<dyn PermissionRepository>,
@@ -49,6 +51,7 @@ pub struct ProfileService {
 impl ProfileService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        settings: Arc<Settings>,
         user_repo: Arc<dyn UserRepository>,
         role_repo: Arc<dyn RoleRepository>,
         permission_repo: Arc<dyn PermissionRepository>,
@@ -58,6 +61,7 @@ impl ProfileService {
         audit_service: AuditService,
     ) -> Self {
         Self {
+            settings,
             user_repo,
             role_repo,
             permission_repo,
@@ -92,45 +96,82 @@ impl ProfileService {
         &self,
         actor: &AuthenticatedUser,
         req: UpdateProfileRequest,
-    ) -> Result<UserResponse, AppError> {
+    ) -> Result<(UserResponse, bool), AppError> {
         actor.require_permission("profile.update")?;
         validate_dto(&req)?;
         if let Some(ref profile) = req.profile {
             validate_dto(profile)?;
         }
 
-        let mut user = self
+        let user = self
             .user_repo
             .find_by_id(actor.user_id)
             .await?
             .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User profile not found"))?;
 
         let previous_email = user.email.clone();
-        if let Some(first_name) = req.first_name {
-            user.first_name = first_name.trim().to_string();
-        }
-        if let Some(last_name) = req.last_name {
-            user.last_name = last_name.trim().to_string();
-        }
-        if let Some(email) = req.email {
+        let next_first_name = req.first_name.map(|s| s.trim().to_string());
+        let next_last_name = req.last_name.map(|s| s.trim().to_string());
+        let next_email = if let Some(email) = req.email {
             let normalized = normalize_email(&email);
             if normalized != user.email {
+                let current_password = req.current_password.ok_or_else(|| {
+                    AppError::bad_request(
+                        "CURRENT_PASSWORD_REQUIRED",
+                        "Current password is required to change your email address",
+                    )
+                })?;
+                let valid = verify_password(current_password, user.password_hash.clone()).await?;
+                if !valid {
+                    return Err(AppError::bad_request(
+                        "INVALID_CURRENT_PASSWORD",
+                        "Current password is incorrect",
+                    ));
+                }
                 if self.user_repo.find_by_email(&normalized).await?.is_some() {
                     return Err(AppError::conflict(
                         "EMAIL_ALREADY_EXISTS",
                         "Another account is already using this email address",
                     ));
                 }
-                user.email = normalized;
-                user.email_verified = false;
+                Some(normalized)
+            } else {
+                None
             }
-        }
-        if let Some(profile) = req.profile {
-            user.profile = UserProfileInfo::from(profile);
-        }
+        } else {
+            None
+        };
+        let email_changed = next_email.is_some();
+        let next_profile = req.profile.map(UserProfileInfo::from);
 
-        user.updated_at = BsonDateTime::now();
-        let updated = self.user_repo.update(&user).await?;
+        // Field-scoped atomic $set with status=active guard prevents overwriting concurrent
+        // admin disables, role revocations, or password changes. Changing email also bumps
+        // token_version and (when configured) transitions the account to pending_verification.
+        let updated = self
+            .user_repo
+            .update_profile_fields(
+                actor.user_id,
+                next_first_name,
+                next_last_name,
+                next_email,
+                self.settings.app.require_email_verification,
+                next_profile,
+                BsonDateTime::now(),
+            )
+            .await?
+            .ok_or_else(|| {
+                AppError::forbidden(
+                    "ACCOUNT_INACTIVE",
+                    "Account is no longer active and cannot update its profile",
+                )
+            })?;
+
+        if email_changed {
+            self.refresh_token_repo
+                .revoke_all_for_user(updated.id)
+                .await?;
+            self.permission_cache.invalidate_user(updated.id).await;
+        }
 
         self.audit_service
             .record(
@@ -144,6 +185,7 @@ impl ProfileService {
                 .with_details(json!({
                     "previous_email": previous_email,
                     "email": updated.email,
+                    "email_changed": email_changed,
                     "first_name": updated.first_name,
                     "last_name": updated.last_name,
                 })),
@@ -155,10 +197,9 @@ impl ProfileService {
         let mut permissions: Vec<String> = actor.permissions.iter().cloned().collect();
         permissions.sort();
 
-        Ok(UserResponse::from_user(
-            updated,
-            summaries,
-            Some(permissions),
+        Ok((
+            UserResponse::from_user(updated, summaries, Some(permissions)),
+            email_changed,
         ))
     }
 
@@ -262,7 +303,10 @@ impl ProfileService {
         }
 
         validate_user_memberships_for_account_delete(&self.organisation_repo, user.id).await?;
-        self.user_repo.delete(user.id).await?;
+        let deleted = self.user_repo.delete(user.id).await?;
+        if !deleted {
+            return Err(AppError::not_found("USER_NOT_FOUND", "User not found"));
+        }
         finalize_user_memberships_on_account_delete(
             &self.organisation_repo,
             &self.audit_service,

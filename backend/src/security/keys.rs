@@ -7,6 +7,7 @@ use ed25519_dalek::{
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+use zeroize::Zeroizing;
 
 use crate::{common::errors::AppError, config::Settings};
 
@@ -29,11 +30,11 @@ impl JwtKeyPair {
 
         match (!priv_path.is_empty(), !pub_path.is_empty()) {
             (true, true) => {
-                let private_pem = fs::read(priv_path).map_err(|e| {
+                let private_pem = Zeroizing::new(fs::read(priv_path).map_err(|e| {
                     AppError::internal(format!(
                         "Failed to read JWT private key at {priv_path}: {e}"
                     ))
-                })?;
+                })?);
                 let public_pem = fs::read(pub_path).map_err(|e| {
                     AppError::internal(format!("Failed to read JWT public key at {pub_path}: {e}"))
                 })?;

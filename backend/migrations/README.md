@@ -40,10 +40,15 @@ BSON Data Access Objects (DAOs) and repository implementations live under [`src/
 - `family_id`: Ascending index (`family_id_idx`)
 - `family_id`, `revoked_at`: Compound index (`family_revoked_at_idx`) used to prune old rotated tokens to at most 5 per session family
 - `transport`: Persisted per token (`"cookie"` or `"body"`), strictly binding each token family to its original channel across rotations
+- `csrf_token_hash`: SHA-256 hash of the session's CSRF token (for cookie sessions), cryptographically binding double-submit CSRF checks to the active refresh token
 - `expires_at`: TTL index (`expires_at_ttl`, `expireAfterSeconds: 0`) for automatic MongoDB cleanup of expired tokens
 - `revoked_at`: TTL index (`revoked_at_ttl`, controlled by `REVOKED_TOKEN_RETENTION_SECONDS`, default `3600` seconds; setting `0` drops/disables the index) for automatic cleanup of revoked tokens (active sessions with `revoked_at: null` are unaffected; logout and account deletion also hard-delete tokens immediately)
 
-### 6. `audit_logs`
+### 6. `revoked_access_tokens`
+- `jti`: **Unique** ascending index (`jti_unique`) storing access-token JTIs revoked on single-session `POST /api/v1/auth/logout`
+- `expires_at`: TTL index (`revoked_jti_expires_at_ttl`, `expireAfterSeconds: 0`) automatically purging entries once the revoked access JWT expires
+
+### 7. `audit_logs`
 - `created_at`: Descending index (`audit_created_at_desc`) backing paginated listings and 7-day dashboard activity aggregations, plus optional TTL index (`audit_created_at_ttl`, controlled by `AUDIT_LOG_RETENTION_DAYS`, default `90` days; setting `0` drops/disables the index)
 - `action`, `created_at`: Compound index (`audit_action_created_at`) backing action filters and 24h/7d failed-login & token-reuse security alert counts on the dashboard
 - `resource_type`, `created_at`: Compound index (`audit_resource_type_created_at`)

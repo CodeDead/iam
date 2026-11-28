@@ -12,6 +12,9 @@ version: "3.8"
 services:
   backend:
     image: ${BACKEND_IMAGE}
+    read_only: true
+    tmpfs:
+      - /tmp
     networks:
       - proxy
     secrets:
@@ -45,16 +48,23 @@ services:
       FRONTEND_URL: ${FRONTEND_URL}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
       ALLOWED_BODY_TOKEN_ORIGINS: ${ALLOWED_BODY_TOKEN_ORIGINS:-}
-      ALLOW_BODY_REFRESH_TOKENS: ${ALLOW_BODY_REFRESH_TOKENS:-true}
+      # Disabled by default in production; set to "true" only if non-browser/desktop/WebView clients need JSON-body refresh tokens.
+      ALLOW_BODY_REFRESH_TOKENS: ${ALLOW_BODY_REFRESH_TOKENS:-false}
       REJECT_BROWSER_ORIGIN_FOR_BODY_TOKENS: ${REJECT_BROWSER_ORIGIN_FOR_BODY_TOKENS:-true}
+      ARGON2_MAX_CONCURRENCY: ${ARGON2_MAX_CONCURRENCY:-4}
+      AUTH_MAX_FAILED_LOGIN_ATTEMPTS: ${AUTH_MAX_FAILED_LOGIN_ATTEMPTS:-5}
+      AUTH_ACCOUNT_LOCKOUT_SECONDS: ${AUTH_ACCOUNT_LOCKOUT_SECONDS:-900}
       COOKIE_SECURE: "true"
       COOKIE_SAME_SITE: ${COOKIE_SAME_SITE:-Lax}
       COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
       RATE_LIMIT_AUTH_PER_MINUTE: ${RATE_LIMIT_AUTH_PER_MINUTE:-20}
       RATE_LIMIT_API_PER_MINUTE: ${RATE_LIMIT_API_PER_MINUTE:-300}
-      # Trust CF-Connecting-IP / X-Forwarded-For / X-Real-IP headers from Cloudflare Tunnel + Traefik.
+      # Trust X-Forwarded-For / X-Real-IP from trusted Traefik proxy CIDRs.
+      # Enable TRUST_CF_CONNECTING_IP=true ONLY when origin firewalling or Cloudflare Tunnel guarantees no direct ingress.
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      TRUST_CF_CONNECTING_IP: ${TRUST_CF_CONNECTING_IP:-false}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7}
       # OpenAPI / Swagger UI is disabled by default in production.
       # If enabled, also add PathPrefix(`/swagger-ui`) to the Traefik router rule behind proxy auth.
       ENABLE_SWAGGER_UI: ${ENABLE_SWAGGER_UI:-false}
@@ -91,7 +101,7 @@ services:
       resources:
         limits:
           cpus: "1.0"
-          memory: 256M
+          memory: 384M
       # Traefik v2/v3 Swarm routing labels (same-domain /api routing by default).
       # /health and /health/ready remain internal to Swarm's container healthcheck and are not exposed publicly.
       # To host API on a separate subdomain instead, replace the rule with:
@@ -107,6 +117,11 @@ services:
 
   frontend:
     image: ${FRONTEND_IMAGE}
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
     networks:
       - proxy
     healthcheck:
@@ -137,6 +152,9 @@ services:
         - traefik.http.routers.codedead-ui.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
         - traefik.http.routers.codedead-ui.tls.certresolver=${TRAEFIK_CERT_RESOLVER:-letsencrypt}
         - traefik.http.routers.codedead-ui.priority=10
+        - traefik.http.routers.codedead-ui.middlewares=codedead-hsts
+        - traefik.http.middlewares.codedead-hsts.headers.stsSeconds=31536000
+        - traefik.http.middlewares.codedead-hsts.headers.stsIncludeSubdomains=true
         - traefik.http.services.codedead-ui.loadbalancer.server.port=8080
 
 secrets:

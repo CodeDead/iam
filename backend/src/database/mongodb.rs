@@ -13,10 +13,13 @@ use crate::{
     config::settings::MongoDbSettings,
     repository::{
         audit::audit_log_repository::AUDIT_LOGS_COLLECTION,
-        auth::refresh_token_repository::REFRESH_TOKENS_COLLECTION,
+        auth::refresh_token_repository::{
+            REFRESH_TOKENS_COLLECTION, REVOKED_ACCESS_TOKENS_COLLECTION,
+        },
         organisation::organisation_repository::ORGANISATIONS_COLLECTION,
         permission::permission_repository::PERMISSIONS_COLLECTION,
-        role::role_repository::ROLES_COLLECTION, user::user_repository::USERS_COLLECTION,
+        role::role_repository::ROLES_COLLECTION,
+        user::user_repository::USERS_COLLECTION,
     },
 };
 
@@ -36,6 +39,8 @@ impl MongoDb {
         let mut client_options = ClientOptions::parse(&settings.uri).await?;
         client_options.max_pool_size = Some(settings.max_pool_size);
         client_options.min_pool_size = Some(settings.min_pool_size);
+        client_options.connect_timeout = Some(Duration::from_secs(5));
+        client_options.server_selection_timeout = Some(Duration::from_secs(5));
         client_options.app_name = Some("auth-backend".to_string());
 
         let client = Client::with_options(client_options)?;
@@ -266,6 +271,33 @@ impl MongoDb {
         } else {
             let _ = refresh_tokens.drop_index("revoked_at_ttl").await;
         }
+
+        // Revoked access token JTI denylist collection (auto-expires at JWT exp)
+        let revoked_access_tokens = self
+            .database
+            .collection::<Document>(REVOKED_ACCESS_TOKENS_COLLECTION);
+        revoked_access_tokens
+            .create_indexes(vec![
+                IndexModel::builder()
+                    .keys(doc! { "jti": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .unique(true)
+                            .name("jti_unique".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "expires_at": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .expire_after(Duration::from_secs(0))
+                            .name("revoked_jti_expires_at_ttl".to_string())
+                            .build(),
+                    )
+                    .build(),
+            ])
+            .await?;
 
         // Organisations collection indexes
         let organisations = self

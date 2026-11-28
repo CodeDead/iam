@@ -105,7 +105,8 @@ function getAuditBadgeColor(action = '') {
     action.endsWith('deleted') ||
     action.includes('reused') ||
     action.includes('mismatch') ||
-    action.endsWith('_failed')
+    action.endsWith('_failed') ||
+    action.endsWith('_locked')
   ) {
     return 'red';
   }

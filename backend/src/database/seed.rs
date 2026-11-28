@@ -4,10 +4,13 @@ use std::{
 };
 
 use mongodb::bson::{DateTime as BsonDateTime, oid::ObjectId};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
-    common::{errors::AppError, validation::normalize_email},
+    common::{
+        errors::AppError,
+        validation::{normalize_email, validate_password_strength},
+    },
     config::settings::BootstrapSettings,
     repository::{
         permission::{dao::permission::Permission, permission_repository::PermissionRepository},
@@ -243,6 +246,12 @@ pub async fn seed_system_rbac(
         if existing_super_admins == 0 {
             let email = normalize_email(&bootstrap.super_admin_email);
             if user_repo.find_by_email(&email).await?.is_none() {
+                if let Err(err) = validate_password_strength(&bootstrap.super_admin_password) {
+                    return Err(AppError::Internal(format!(
+                        "BOOTSTRAP_SUPER_ADMIN_PASSWORD does not meet password strength requirements: {}",
+                        err.message.as_deref().unwrap_or("password is too weak")
+                    )));
+                }
                 let password_hash = hash_password(bootstrap.super_admin_password.clone()).await?;
                 let admin_user = User {
                     id: ObjectId::new(),
@@ -254,6 +263,8 @@ pub async fn seed_system_rbac(
                     email_verified: true,
                     roles: vec![sa_role_id],
                     token_version: 1,
+                    failed_login_attempts: 0,
+                    locked_until: None,
                     profile: UserProfileInfo::default(),
                     created_at: now,
                     updated_at: now,
@@ -268,6 +279,11 @@ pub async fn seed_system_rbac(
                     }
                     Err(err) => return Err(err),
                 }
+            } else {
+                warn!(
+                    email = %email,
+                    "No active Super Administrator exists, but BOOTSTRAP_SUPER_ADMIN_EMAIL already belongs to an existing account; skipping bootstrap"
+                );
             }
         }
     }

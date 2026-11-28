@@ -36,6 +36,7 @@ use crate::{
 
 const MAX_SELF_SERVICE_OWNED_ORGANISATIONS: usize = 10;
 const MAX_PENDING_INVITATIONS_PER_ORG: usize = 100;
+const MAX_ORG_MEMBERS: usize = 500;
 
 #[derive(Clone)]
 pub struct OrganisationService {
@@ -101,7 +102,11 @@ impl OrganisationService {
         let user_map = self.load_member_users(&orgs).await?;
         let items = orgs
             .into_iter()
-            .map(|org| build_organisation_response(org, &user_map, can_read_users))
+            .map(|org| {
+                let is_org_manager = active_member_role(&org, actor.user_id)
+                    .is_some_and(OrganisationMemberRole::can_manage_members);
+                build_organisation_response(org, &user_map, can_read_users, is_org_manager)
+            })
             .collect();
 
         Ok(PaginatedResponse::new(
@@ -128,7 +133,7 @@ impl OrganisationService {
         if !can_read_global && !is_org_manager {
             return Err(AppError::forbidden(
                 "INSUFFICIENT_PERMISSIONS",
-                "You do not have permission to view this organisation's member roster",
+                "You do not have permission to access this organisation",
             ));
         }
 
@@ -137,6 +142,7 @@ impl OrganisationService {
             org,
             &user_map,
             actor.has_permission("users.read"),
+            is_org_manager,
         ))
     }
 
@@ -367,10 +373,13 @@ impl OrganisationService {
         let user_map = self
             .load_member_users(std::slice::from_ref(&created))
             .await?;
+        let is_org_manager = active_member_role(&created, actor.user_id)
+            .is_some_and(OrganisationMemberRole::can_manage_members);
         Ok(build_organisation_response(
             created,
             &user_map,
             actor.has_permission("users.read"),
+            is_org_manager || has_global_manage,
         ))
     }
 
@@ -391,6 +400,12 @@ impl OrganisationService {
             active_member_role(&org, actor.user_id) == Some(OrganisationMemberRole::Owner);
 
         if !can_update_global && !is_owner {
+            if active_member_role(&org, actor.user_id).is_none() {
+                return Err(AppError::forbidden(
+                    "INSUFFICIENT_PERMISSIONS",
+                    "You do not have permission to access this organisation",
+                ));
+            }
             return Err(AppError::forbidden(
                 "INSUFFICIENT_PERMISSIONS",
                 "Only an organisation owner or authorized administrator can update organisation details",
@@ -450,6 +465,7 @@ impl OrganisationService {
             updated,
             &user_map,
             actor.has_permission("users.read"),
+            is_owner,
         ))
     }
 
@@ -463,14 +479,29 @@ impl OrganisationService {
             active_member_role(&org, actor.user_id) == Some(OrganisationMemberRole::Owner);
 
         if !can_delete_global && !is_owner {
+            if active_member_role(&org, actor.user_id).is_none() {
+                return Err(AppError::forbidden(
+                    "INSUFFICIENT_PERMISSIONS",
+                    "You do not have permission to access this organisation",
+                ));
+            }
             return Err(AppError::forbidden(
                 "INSUFFICIENT_PERMISSIONS",
                 "Only an organisation owner or authorized administrator can delete this organisation",
             ));
         }
 
-        let deleted = self.organisation_repo.delete(org_id).await?;
+        let deleted = self
+            .organisation_repo
+            .delete_if_version(org_id, org.version)
+            .await?;
         if !deleted {
+            if self.organisation_repo.find_by_id(org_id).await?.is_some() {
+                return Err(AppError::conflict(
+                    "CONCURRENT_MODIFICATION",
+                    "Organisation was modified concurrently by another request; please retry",
+                ));
+            }
             if can_delete_global || actor.has_permission("organisations.read") {
                 return Err(AppError::not_found(
                     "ORGANISATION_NOT_FOUND",
@@ -521,6 +552,12 @@ impl OrganisationService {
         let is_org_manager = actor_org_role.is_some_and(OrganisationMemberRole::can_manage_members);
 
         if !has_global_manage && !is_org_manager {
+            if actor_org_role.is_none() {
+                return Err(AppError::forbidden(
+                    "INSUFFICIENT_PERMISSIONS",
+                    "You do not have permission to access this organisation",
+                ));
+            }
             return Err(AppError::forbidden(
                 "INSUFFICIENT_PERMISSIONS",
                 "You do not have permission to manage members of this organisation",
@@ -611,6 +648,13 @@ impl OrganisationService {
             ));
         }
 
+        if org.members.len() >= MAX_ORG_MEMBERS {
+            return Err(AppError::conflict(
+                "MEMBER_LIMIT_REACHED",
+                format!("An organisation may have at most {MAX_ORG_MEMBERS} members"),
+            ));
+        }
+
         let now = BsonDateTime::now();
         // Self-service org managers always send an invitation (`invited`) so user details remain
         // private until the user explicitly accepts membership. Platform admins may specify status.
@@ -673,6 +717,7 @@ impl OrganisationService {
             updated,
             &user_map,
             actor.has_permission("users.read"),
+            is_org_manager || has_global_manage,
         ))
     }
 
@@ -704,6 +749,12 @@ impl OrganisationService {
         let actor_org_role = active_member_role(&org, actor.user_id);
         let is_org_manager = actor_org_role.is_some_and(OrganisationMemberRole::can_manage_members);
         if !has_global_manage && !is_org_manager {
+            if actor_org_role.is_none() {
+                return Err(AppError::forbidden(
+                    "INSUFFICIENT_PERMISSIONS",
+                    "You do not have permission to access this organisation",
+                ));
+            }
             return Err(AppError::forbidden(
                 "INSUFFICIENT_PERMISSIONS",
                 "You do not have permission to manage members of this organisation",
@@ -823,6 +874,7 @@ impl OrganisationService {
             updated,
             &user_map,
             actor.has_permission("users.read"),
+            is_org_manager || has_global_manage,
         ))
     }
 
@@ -842,6 +894,12 @@ impl OrganisationService {
         let actor_org_role = active_member_role(&org, actor.user_id);
         let is_org_manager = actor_org_role.is_some_and(OrganisationMemberRole::can_manage_members);
         if !has_global_manage && !is_org_manager {
+            if actor_org_role.is_none() {
+                return Err(AppError::forbidden(
+                    "INSUFFICIENT_PERMISSIONS",
+                    "You do not have permission to access this organisation",
+                ));
+            }
             return Err(AppError::forbidden(
                 "INSUFFICIENT_PERMISSIONS",
                 "You do not have permission to remove members from this organisation",
@@ -930,6 +988,7 @@ impl OrganisationService {
             updated,
             &user_map,
             actor.has_permission("users.read"),
+            is_org_manager || has_global_manage,
         ))
     }
 
@@ -950,7 +1009,7 @@ impl OrganisationService {
             .ok_or_else(|| {
                 AppError::forbidden(
                     "INSUFFICIENT_PERMISSIONS",
-                    "You do not have an invitation to this organisation",
+                    "You do not have permission to access this organisation",
                 )
             })?;
 
@@ -1013,7 +1072,7 @@ impl OrganisationService {
             .ok_or_else(|| {
                 AppError::forbidden(
                     "INSUFFICIENT_PERMISSIONS",
-                    "You are not a member of this organisation",
+                    "You do not have permission to access this organisation",
                 )
             })?;
 
@@ -1183,27 +1242,33 @@ pub async fn finalize_user_memberships_on_account_delete(
             .any(|m| m.user_id != target_user_id && m.status == OrganisationMemberStatus::Active);
 
         if user_is_active_owner && !has_other_active_member {
-            organisation_repo.delete(org.id).await?;
-            audit_service
-                .record(
-                    AuditEvent::by_actor(
-                        actor,
-                        "organisation.deleted",
-                        "organisation",
-                        format!(
-                            "Auto-deleted solo organisation '{}' on owner account deletion",
-                            org.name
-                        ),
+            // Version-guarded delete ensures we never delete an organisation where another
+            // member concurrently accepted an invitation between read and delete.
+            if organisation_repo
+                .delete_if_version(org.id, org.version)
+                .await?
+            {
+                audit_service
+                    .record(
+                        AuditEvent::by_actor(
+                            actor,
+                            "organisation.deleted",
+                            "organisation",
+                            format!(
+                                "Auto-deleted solo organisation '{}' on owner account deletion",
+                                org.name
+                            ),
+                        )
+                        .with_resource(org.id.to_hex(), org.name.clone())
+                        .with_details(json!({
+                            "name": org.name,
+                            "reason": "sole_active_owner_account_deleted",
+                            "removed_user_id": target_user_id.to_hex(),
+                        }))
+                        .as_warning(),
                     )
-                    .with_resource(org.id.to_hex(), org.name.clone())
-                    .with_details(json!({
-                        "name": org.name,
-                        "reason": "sole_active_owner_account_deleted",
-                        "removed_user_id": target_user_id.to_hex(),
-                    }))
-                    .as_warning(),
-                )
-                .await;
+                    .await;
+            }
         }
     }
 
@@ -1258,6 +1323,7 @@ fn build_organisation_response(
     org: Organisation,
     user_map: &HashMap<ObjectId, User>,
     can_read_users: bool,
+    can_manage_org: bool,
 ) -> OrganisationResponse {
     let member_count = org.members.len() as u64;
     let active_member_count = org
@@ -1271,13 +1337,23 @@ fn build_organisation_response(
         .into_iter()
         .map(|member| {
             let user = user_map.get(&member.user_id);
-            // Data minimization: without global `users.read`, personal display names remain
-            // redacted for pending invitations until the user accepts, while accepted (active or
-            // suspended) members retain their display names in the roster.
-            let expose_name = can_read_users || member.status != OrganisationMemberStatus::Invited;
+            // Data minimization:
+            // - Callers with global `users.read` see full identity fields.
+            // - Org owners/admins (or global org managers) see member emails and display names
+            //   for accepted (active/suspended) members, while keeping names redacted for
+            //   pending invitations until the user accepts.
+            // - Callers with only `organisations.read` (without `users.read` and not managing
+            //   this org) do not receive personal names or email addresses.
+            let expose_email = can_read_users || can_manage_org;
+            let expose_name = can_read_users
+                || (can_manage_org && member.status != OrganisationMemberStatus::Invited);
             OrganisationMemberResponse {
                 user_id: member.user_id.to_hex(),
-                email: user.map(|u| u.email.clone()),
+                email: if expose_email {
+                    user.map(|u| u.email.clone())
+                } else {
+                    None
+                },
                 first_name: if expose_name {
                     user.map(|u| u.first_name.clone())
                 } else {

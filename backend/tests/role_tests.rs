@@ -212,7 +212,7 @@ async fn role_crud_system_role_protection_and_immediate_permission_revocation() 
     .await;
     assert_eq!(delete_sys_role.status(), StatusCode::FORBIDDEN);
 
-    // Custom role can be deleted cleanly
+    // Custom role can be deleted cleanly, and Bob falls back to the default User role (never 0 roles)
     let delete_custom = test::call_service(
         &app,
         test::TestRequest::delete()
@@ -222,4 +222,154 @@ async fn role_crud_system_role_protection_and_immediate_permission_revocation() 
     )
     .await;
     assert_eq!(delete_custom.status(), StatusCode::NO_CONTENT);
+
+    let bob_after_delete = state
+        .user_repo
+        .find_by_email("bob@test.local")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_after_delete.roles.len(), 1);
+    assert_eq!(bob_after_delete.roles[0].to_hex(), system_user_role_id);
+}
+
+#[actix_web::test]
+async fn non_super_admin_cannot_strip_system_or_higher_privileged_roles() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    // Login as Super Administrator
+    let sa_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let sa_body: Value = test::read_body_json(sa_resp).await;
+    let sa_token = sa_body["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Super Admin creates a custom role holding permissions.create (which Administrator lacks)
+    let perm_create_id = state
+        .permission_repo
+        .find_by_name("permissions.create")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_hex();
+    let elevated_role_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "Schema Architect",
+                "description": "Can create permissions",
+                "permission_ids": [perm_create_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(elevated_role_resp.status(), StatusCode::CREATED);
+    let elevated_role_body: Value = test::read_body_json(elevated_role_resp).await;
+    let elevated_role_id = elevated_role_body["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create an Administrator user (has roles.update & roles.delete, lacks permissions.create)
+    let admin_role_id = state
+        .role_repo
+        .find_by_name("Administrator")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_hex();
+    let create_admin = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "first_name": "Sub",
+                "last_name": "Admin",
+                "email": "subadmin@test.local",
+                "password": "SubAdminPassword123!",
+                "role_ids": [admin_role_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_admin.status(), StatusCode::CREATED);
+
+    let sub_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "subadmin@test.local",
+                "password": "SubAdminPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let sub_body: Value = test::read_body_json(sub_login).await;
+    let sub_token = sub_body["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Administrator cannot wipe permissions on a system role (User)
+    let user_role_id = state
+        .role_repo
+        .find_by_name(ROLE_USER)
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_hex();
+    let strip_sys = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/roles/{user_role_id}/permissions"))
+            .insert_header(("Authorization", format!("Bearer {sub_token}")))
+            .set_json(json!({ "permission_ids": [] }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(strip_sys.status(), StatusCode::FORBIDDEN);
+
+    // Administrator cannot wipe permissions on or delete a higher-privileged custom role
+    let strip_custom = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/roles/{elevated_role_id}/permissions"))
+            .insert_header(("Authorization", format!("Bearer {sub_token}")))
+            .set_json(json!({ "permission_ids": [] }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(strip_custom.status(), StatusCode::FORBIDDEN);
+
+    let delete_custom = test::call_service(
+        &app,
+        test::TestRequest::delete()
+            .uri(&format!("/api/v1/roles/{elevated_role_id}"))
+            .insert_header(("Authorization", format!("Bearer {sub_token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(delete_custom.status(), StatusCode::FORBIDDEN);
 }

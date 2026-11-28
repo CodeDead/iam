@@ -24,7 +24,7 @@ RUN node .yarn/releases/yarn-4.19.0.cjs build && node -e ' \
     try { extra = " " + new URL(raw).origin; } catch {} \
   } \
   const tpl = fs.readFileSync("security-headers.inc", "utf8"); \
-  fs.writeFileSync("security-headers.rendered.inc", tpl.replace("__CSP_CONNECT_EXTRA__", extra)); \
+  fs.writeFileSync("security-headers.rendered.inc", tpl.replace("connect-src '\''self'\'';", `connect-src '\''self'\''${extra};`)); \
 '
 
 # ---- Runtime Stage (Non-Root Unprivileged Nginx) ----

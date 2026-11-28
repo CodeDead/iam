@@ -13,14 +13,23 @@ import {
 } from '@mantine/core';
 import { Suspense } from 'react';
 import { IconMoon, IconShieldCheck, IconSun } from '@tabler/icons-react';
-import { Outlet } from 'react-router-dom';
+import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import RouteFallback from '../components/common/RouteFallback';
+import { useAuth } from '../hooks/useAuth';
 
 const AuthLayout = () => {
+  const { isAuthenticated, isLoading } = useAuth();
+  const location = useLocation();
   const { setColorScheme } = useMantineColorScheme();
   const computedColorScheme = useComputedColorScheme('light', { getInitialValueInEffect: true });
 
   const toggleColorScheme = () => setColorScheme(computedColorScheme === 'dark' ? 'light' : 'dark');
+
+  // Redirect already-authenticated users away from /login and /register (unless LoginPage is
+  // completing a post-login redirect with an explicit `from` target).
+  if (!isLoading && isAuthenticated && !location.state?.from) {
+    return <Navigate to="/" replace />;
+  }
 
   return (
     <Box mih="100vh" bg="var(--mantine-color-body)" py="md" px="md">

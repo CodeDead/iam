@@ -7,7 +7,7 @@ use crate::common::errors::AppError;
 
 pub fn parse_object_id(id: &str) -> Result<ObjectId, AppError> {
     ObjectId::parse_str(id.trim())
-        .map_err(|_| AppError::bad_request("INVALID_ID", format!("Invalid resource ID: '{id}'")))
+        .map_err(|_| AppError::bad_request("INVALID_ID", "Invalid resource ID format"))
 }
 
 pub fn validate_dto<T: Validate>(dto: &T) -> Result<(), AppError> {
@@ -55,7 +55,33 @@ pub fn validate_password_strength(password: &str) -> Result<(), ValidationError>
     Ok(())
 }
 
+fn reject_control_chars(value: &str) -> Result<(), ValidationError> {
+    if value.chars().any(char::is_control) {
+        let mut err = ValidationError::new("control_characters");
+        err.message = Some("Must not contain control or newline characters".into());
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn validate_no_control_chars(value: &str) -> Result<(), ValidationError> {
+    reject_control_chars(value)
+}
+
+pub fn validate_bio_chars(value: &str) -> Result<(), ValidationError> {
+    if value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        let mut err = ValidationError::new("control_characters");
+        err.message = Some("Bio contains invalid control characters".into());
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn validate_name_trimmed(value: &str) -> Result<(), ValidationError> {
+    reject_control_chars(value)?;
     let count = value.trim().chars().count();
     if !(1..=80).contains(&count) {
         let mut err = ValidationError::new("trimmed_length");
@@ -66,6 +92,7 @@ pub fn validate_name_trimmed(value: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate_role_name_trimmed(value: &str) -> Result<(), ValidationError> {
+    reject_control_chars(value)?;
     let count = value.trim().chars().count();
     if !(2..=80).contains(&count) {
         let mut err = ValidationError::new("trimmed_length");
@@ -76,6 +103,7 @@ pub fn validate_role_name_trimmed(value: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate_organisation_name_trimmed(value: &str) -> Result<(), ValidationError> {
+    reject_control_chars(value)?;
     let count = value.trim().chars().count();
     if !(2..=120).contains(&count) {
         let mut err = ValidationError::new("trimmed_length");
@@ -86,6 +114,7 @@ pub fn validate_organisation_name_trimmed(value: &str) -> Result<(), ValidationE
 }
 
 pub fn validate_description_trimmed(value: &str) -> Result<(), ValidationError> {
+    reject_control_chars(value)?;
     let count = value.trim().chars().count();
     if !(1..=255).contains(&count) {
         let mut err = ValidationError::new("trimmed_length");

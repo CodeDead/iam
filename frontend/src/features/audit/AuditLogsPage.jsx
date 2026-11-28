@@ -64,7 +64,9 @@ const ACTION_OPTIONS = [
   { value: 'auth.registered', label: 'auth.registered' },
   { value: 'auth.login', label: 'auth.login' },
   { value: 'auth.login_failed', label: 'auth.login_failed' },
+  { value: 'auth.account_locked', label: 'auth.account_locked' },
   { value: 'auth.logout', label: 'auth.logout' },
+  { value: 'auth.logout_all', label: 'auth.logout_all' },
   { value: 'auth.refresh_token_reused', label: 'auth.refresh_token_reused' },
   {
     value: 'auth.refresh_token_transport_mismatch',
@@ -77,7 +79,8 @@ function getActionBadgeColor(action = '') {
     action.endsWith('deleted') ||
     action.includes('reused') ||
     action.includes('mismatch') ||
-    action.endsWith('_failed')
+    action.endsWith('_failed') ||
+    action.endsWith('_locked')
   ) {
     return 'red';
   }

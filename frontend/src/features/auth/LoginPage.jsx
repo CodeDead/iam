@@ -14,24 +14,34 @@ const ROUTE_PERMISSIONS = {
   '/profile': 'profile.read',
 };
 
-function resolvePostLoginRedirect(fromPath, permissions = []) {
+const BLOCKED_REDIRECT_PATHS = new Set(['/login', '/register', '/forbidden', '/unauthorized']);
+
+function resolvePostLoginRedirect(fromLocation, permissions = []) {
+  const fromPath = typeof fromLocation === 'string' ? fromLocation : fromLocation?.pathname;
+  const fromSearch =
+    typeof fromLocation === 'object' && typeof fromLocation?.search === 'string'
+      ? fromLocation.search
+      : '';
+
   if (
-    !fromPath ||
+    typeof fromPath !== 'string' ||
     !fromPath.startsWith('/') ||
     fromPath.startsWith('//') ||
-    fromPath === '/login' ||
-    fromPath === '/register' ||
-    fromPath === '/forbidden'
+    fromPath.includes('\\') ||
+    BLOCKED_REDIRECT_PATHS.has(fromPath)
   ) {
     return '/';
   }
-  const required = Object.entries(ROUTE_PERMISSIONS).find(([prefix]) =>
-    fromPath.startsWith(prefix)
+
+  const required = Object.entries(ROUTE_PERMISSIONS).find(
+    ([prefix]) => fromPath === prefix || fromPath.startsWith(`${prefix}/`)
   )?.[1];
   if (required && !permissions.includes(required)) {
     return '/';
   }
-  return fromPath;
+
+  const safeSearch = fromSearch.startsWith('?') && !fromSearch.includes('\\') ? fromSearch : '';
+  return `${fromPath}${safeSearch}`;
 }
 
 const LoginPage = () => {
@@ -60,10 +70,7 @@ const LoginPage = () => {
         email: values.email.trim(),
         password: values.password,
       });
-      const redirectTo = resolvePostLoginRedirect(
-        location.state?.from?.pathname,
-        session?.permissions || []
-      );
+      const redirectTo = resolvePostLoginRedirect(location.state?.from, session?.permissions || []);
       navigate(redirectTo, { replace: true });
     } catch (err) {
       setError(extractApiError(err, 'Unable to sign in'));

@@ -379,4 +379,48 @@ async fn user_crud_authorization_disabled_account_and_privilege_escalation_rules
     )
     .await;
     assert_eq!(mod_edit_admin.status(), StatusCode::FORBIDDEN);
+
+    // Moderator CANNOT self-set email_verified=true on their own account
+    let mod_user_id = state
+        .user_repo
+        .find_by_email("mod1@test.local")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_hex();
+    let mod_self_verify = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/users/{mod_user_id}"))
+            .insert_header(("Authorization", format!("Bearer {mod_token}")))
+            .set_json(json!({ "email_verified": true }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(mod_self_verify.status(), StatusCode::FORBIDDEN);
+
+    // Admin changing another user's email resets email_verified and revokes their active access token
+    let sa_change_mod_email = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/users/{mod_user_id}"))
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({ "email": "mod1-renamed@test.local" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(sa_change_mod_email.status(), StatusCode::OK);
+    let renamed_body: Value = test::read_body_json(sa_change_mod_email).await;
+    assert_eq!(renamed_body["data"]["email_verified"], false);
+
+    let mod_me_after = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header(("Authorization", format!("Bearer {mod_token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(mod_me_after.status(), StatusCode::UNAUTHORIZED);
 }

@@ -168,6 +168,17 @@ async fn authenticate_request(req: &ServiceRequest) -> Result<AuthenticatedUser,
         ));
     }
 
+    if state
+        .refresh_token_repo
+        .is_access_token_revoked(&claims.jti)
+        .await?
+    {
+        return Err(AppError::unauthorized(
+            "SESSION_REVOKED",
+            "Authentication token has been revoked; please sign in again",
+        ));
+    }
+
     let resolved = state
         .permission_cache
         .resolve_user_access(

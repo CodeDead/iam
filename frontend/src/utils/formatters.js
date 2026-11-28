@@ -21,7 +21,7 @@ export function formatUserName(user) {
 }
 
 export function groupPermissionsByResource(permissions) {
-  const groups = {};
+  const groups = Object.create(null);
   for (const perm of permissions || []) {
     const key = perm.resource || 'other';
     if (!groups[key]) {

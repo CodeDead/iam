@@ -180,6 +180,8 @@ impl UserService {
             email_verified: req.email_verified.unwrap_or(false),
             roles: assigned_roles.iter().map(|r| r.id).collect(),
             token_version: 1,
+            failed_login_attempts: 0,
+            locked_until: None,
             profile: req.profile.map(UserProfileInfo::from).unwrap_or_default(),
             created_at: now,
             updated_at: now,
@@ -219,7 +221,7 @@ impl UserService {
         }
 
         let user_id = parse_object_id(id)?;
-        let mut user = self.find_user_or_not_found(user_id).await?;
+        let user = self.find_user_or_not_found(user_id).await?;
 
         if !actor.is_super_admin && self.user_has_super_admin_role(&user).await? {
             return Err(AppError::forbidden(
@@ -229,14 +231,21 @@ impl UserService {
         }
         self.ensure_actor_can_manage_target(actor, &user).await?;
 
+        if actor.user_id == user_id
+            && !actor.is_super_admin
+            && req.email_verified == Some(true)
+            && !user.email_verified
+        {
+            return Err(AppError::forbidden(
+                "SELF_EMAIL_VERIFICATION_FORBIDDEN",
+                "Users cannot mark their own email address as verified",
+            ));
+        }
+
         let previous_email = user.email.clone();
-        if let Some(first_name) = req.first_name {
-            user.first_name = first_name.trim().to_string();
-        }
-        if let Some(last_name) = req.last_name {
-            user.last_name = last_name.trim().to_string();
-        }
-        if let Some(email) = req.email {
+        let next_first_name = req.first_name.map(|s| s.trim().to_string());
+        let next_last_name = req.last_name.map(|s| s.trim().to_string());
+        let next_email = if let Some(email) = req.email {
             let normalized = normalize_email(&email);
             if normalized != user.email {
                 if self.user_repo.find_by_email(&normalized).await?.is_some() {
@@ -245,18 +254,42 @@ impl UserService {
                         "A user with this email address already exists",
                     ));
                 }
-                user.email = normalized;
+                Some(normalized)
+            } else {
+                None
             }
-        }
-        if let Some(email_verified) = req.email_verified {
-            user.email_verified = email_verified;
-        }
-        if let Some(profile) = req.profile {
-            user.profile = UserProfileInfo::from(profile);
-        }
+        } else {
+            None
+        };
+        let email_changed = next_email.is_some();
+        let next_email_verified = if email_changed {
+            // Reset verification when an admin changes a user's email unless explicitly re-verified.
+            Some(req.email_verified.unwrap_or(false))
+        } else {
+            req.email_verified
+        };
+        let next_profile = req.profile.map(UserProfileInfo::from);
 
-        user.updated_at = BsonDateTime::now();
-        let updated = self.user_repo.update(&user).await?;
+        let updated = self
+            .user_repo
+            .update_admin_fields(
+                user_id,
+                next_first_name,
+                next_last_name,
+                next_email,
+                next_email_verified,
+                email_changed,
+                next_profile,
+                BsonDateTime::now(),
+            )
+            .await?
+            .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
+        if email_changed {
+            self.refresh_token_repo
+                .revoke_all_for_user(updated.id)
+                .await?;
+            self.permission_cache.invalidate_user(updated.id).await;
+        }
         self.audit_service
             .record(
                 AuditEvent::by_actor(
@@ -295,7 +328,7 @@ impl UserService {
             ));
         }
 
-        let mut user = self.find_user_or_not_found(target_id).await?;
+        let user = self.find_user_or_not_found(target_id).await?;
         let target_is_super_admin = self.user_has_super_admin_role(&user).await?;
 
         if target_is_super_admin && !actor.is_super_admin {
@@ -314,13 +347,17 @@ impl UserService {
         }
 
         let previous_status = user.status;
-        user.status = req.status;
-        user.updated_at = BsonDateTime::now();
-        if req.status != AccountStatus::Active {
-            user.token_version = user.token_version.saturating_add(1);
-        }
-
-        let updated = self.user_repo.update(&user).await?;
+        let bump_token_version = req.status != AccountStatus::Active;
+        let updated = self
+            .user_repo
+            .update_status(
+                target_id,
+                req.status,
+                bump_token_version,
+                BsonDateTime::now(),
+            )
+            .await?
+            .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
         if req.status != AccountStatus::Active {
             self.refresh_token_repo
                 .revoke_all_for_user(updated.id)
@@ -379,7 +416,10 @@ impl UserService {
         }
 
         validate_user_memberships_for_account_delete(&self.organisation_repo, target_id).await?;
-        self.user_repo.delete(target_id).await?;
+        let deleted = self.user_repo.delete(target_id).await?;
+        if !deleted {
+            return Err(AppError::not_found("USER_NOT_FOUND", "User not found"));
+        }
         finalize_user_memberships_on_account_delete(
             &self.organisation_repo,
             &self.audit_service,
@@ -434,7 +474,7 @@ impl UserService {
             ));
         }
 
-        let mut user = self.find_user_or_not_found(target_id).await?;
+        let user = self.find_user_or_not_found(target_id).await?;
         let target_was_super_admin = self.user_has_super_admin_role(&user).await?;
 
         if target_was_super_admin && !actor.is_super_admin {
@@ -454,10 +494,12 @@ impl UserService {
             self.ensure_not_last_active_super_admin().await?;
         }
 
-        user.roles = new_roles.iter().map(|r| r.id).collect();
-        user.token_version = user.token_version.saturating_add(1);
-        user.updated_at = BsonDateTime::now();
-        let updated = self.user_repo.update(&user).await?;
+        let new_role_ids: Vec<ObjectId> = new_roles.iter().map(|r| r.id).collect();
+        let updated = self
+            .user_repo
+            .update_roles(target_id, &new_role_ids, BsonDateTime::now())
+            .await?
+            .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
 
         // Immediately invalidate permission cache and revoke refresh tokens for security-sensitive changes.
         self.permission_cache.invalidate_user(updated.id).await;
@@ -615,14 +657,10 @@ impl UserService {
             return Ok(());
         }
 
+        // Always resolve target access directly from DB for security-critical mutation guards.
         let target_access = self
             .permission_cache
-            .resolve_user_access(
-                target.id,
-                &target.roles,
-                &self.role_repo,
-                &self.permission_repo,
-            )
+            .resolve_user_access_uncached(&target.roles, &self.role_repo, &self.permission_repo)
             .await?;
 
         if target_access.is_super_admin {

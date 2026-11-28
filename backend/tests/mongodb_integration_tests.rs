@@ -136,6 +136,7 @@ async fn mongodb_repositories_indexes_and_seeding() {
         token_hash: "hash_a".to_string(),
         family_id: "fam_mongo".to_string(),
         transport: RefreshTokenTransport::Body,
+        csrf_token_hash: None,
         expires_at: BsonDateTime::from_millis(now.timestamp_millis() + 60_000),
         revoked_at: None,
         replaced_by_hash: None,
@@ -177,6 +178,31 @@ async fn mongodb_repositories_indexes_and_seeding() {
         !state
             .refresh_token_repo
             .rotate("hash_a", &token_c)
+            .await
+            .unwrap()
+    );
+
+    // 5. Verify access token JTI denylist persistence
+    let jti = format!("jti-{}", uuid::Uuid::new_v4());
+    assert!(
+        !state
+            .refresh_token_repo
+            .is_access_token_revoked(&jti)
+            .await
+            .unwrap()
+    );
+    state
+        .refresh_token_repo
+        .revoke_access_token_jti(
+            &jti,
+            BsonDateTime::from_millis(now.timestamp_millis() + 60_000),
+        )
+        .await
+        .unwrap();
+    assert!(
+        state
+            .refresh_token_repo
+            .is_access_token_revoked(&jti)
             .await
             .unwrap()
     );

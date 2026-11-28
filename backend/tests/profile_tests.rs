@@ -127,3 +127,121 @@ async fn self_service_account_deletion_verifies_password_protects_last_super_adm
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["actor_email"], "selfdelete@test.local");
 }
+
+#[actix_web::test]
+async fn profile_email_change_requires_password_revokes_sessions_and_rejects_control_chars() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Email",
+                "last_name": "Changer",
+                "email": "old-email@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let token = test::read_body_json::<Value, _>(reg).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Control chars in profile phone/job_title are rejected (422)
+    let bad_profile = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(json!({
+                "profile": {
+                    "phone": "+12345\nInjected",
+                    "bio": "Line1\nLine2"
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bad_profile.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Changing email without current_password fails with 400 CURRENT_PASSWORD_REQUIRED
+    let missing_pw = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(json!({
+                "email": "new-email@test.local"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(missing_pw.status(), StatusCode::BAD_REQUEST);
+    let missing_pw_body: Value = test::read_body_json(missing_pw).await;
+    assert_eq!(
+        missing_pw_body["error"]["code"],
+        "CURRENT_PASSWORD_REQUIRED"
+    );
+
+    // 3. Wrong current_password fails with 400 INVALID_CURRENT_PASSWORD
+    let wrong_pw = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(json!({
+                "email": "new-email@test.local",
+                "current_password": "WrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(wrong_pw.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Correct current_password updates email, clears cookies, and revokes active access token
+    let ok_email = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(json!({
+                "email": "new-email@test.local",
+                "current_password": "StrongPassword123!",
+                "profile": {
+                    "bio": "Line1\nLine2"
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ok_email.status(), StatusCode::OK);
+    assert!(
+        ok_email
+            .response()
+            .cookies()
+            .any(|c| c.name() == "refresh_token" && c.value().is_empty())
+    );
+    let ok_body: Value = test::read_body_json(ok_email).await;
+    assert_eq!(ok_body["data"]["email"], "new-email@test.local");
+    assert_eq!(ok_body["data"]["email_verified"], false);
+
+    // Old access token must be invalidated immediately via token_version bump
+    let me_after = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(me_after.status(), StatusCode::UNAUTHORIZED);
+}

@@ -187,6 +187,7 @@ impl AuditLogRepository for MongoAuditLogRepository {
                                         "$action",
                                         [
                                             "auth.login_failed",
+                                            "auth.account_locked",
                                             "auth.refresh_token_reused",
                                             "auth.refresh_token_transport_mismatch"
                                         ]
