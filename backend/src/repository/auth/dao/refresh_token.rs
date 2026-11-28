@@ -28,6 +28,10 @@ pub struct RefreshToken {
     pub family_id: String,
     #[serde(default)]
     pub transport: RefreshTokenTransport,
+    #[serde(default)]
+    pub csrf_token_hash: Option<String>,
+    #[serde(default)]
+    pub token_version: Option<u64>,
     pub expires_at: BsonDateTime,
     #[serde(default)]
     pub revoked_at: Option<BsonDateTime>,

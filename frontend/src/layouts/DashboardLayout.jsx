@@ -3,8 +3,10 @@ import {
   AppShell,
   Avatar,
   Burger,
+  Button,
   Group,
   Menu,
+  ScrollArea,
   Text,
   ThemeIcon,
   Tooltip,
@@ -20,7 +22,7 @@ import {
   IconSun,
   IconUserCircle,
 } from '@tabler/icons-react';
-import { Suspense } from 'react';
+import { Suspense, useState } from 'react';
 import { Outlet, useNavigate } from 'react-router-dom';
 import RouteFallback from '../components/common/RouteFallback';
 import SidebarNav from '../components/navigation/SidebarNav';
@@ -30,6 +32,7 @@ import { formatUserName } from '../utils/formatters';
 
 const DashboardLayout = () => {
   const [opened, { toggle, close }] = useDisclosure();
+  const [loggingOut, setLoggingOut] = useState(false);
   const { user, logout } = useAuth();
   const { hasPermission } = usePermissions();
   const navigate = useNavigate();
@@ -38,8 +41,15 @@ const DashboardLayout = () => {
   const toggleColorScheme = () => setColorScheme(computedColorScheme === 'dark' ? 'light' : 'dark');
 
   const handleLogout = async () => {
-    await logout();
-    navigate('/login', { replace: true, state: null });
+    if (loggingOut) return;
+    setLoggingOut(true);
+    close();
+    try {
+      await logout();
+      navigate('/login', { replace: true, state: null });
+    } finally {
+      setLoggingOut(false);
+    }
   };
 
   const fullName = formatUserName(user);
@@ -49,7 +59,7 @@ const DashboardLayout = () => {
   return (
     <AppShell
       header={{ height: 60 }}
-      navbar={{ width: 250, breakpoint: 'sm', collapsed: { mobile: !opened } }}
+      navbar={{ width: 260, breakpoint: 'sm', collapsed: { mobile: !opened } }}
       padding="md"
     >
       <AppShell.Header>
@@ -122,7 +132,26 @@ const DashboardLayout = () => {
       </AppShell.Header>
 
       <AppShell.Navbar p="md">
-        <SidebarNav onNavigate={close} />
+        <AppShell.Section grow component={ScrollArea} mx="-xs" px="xs" type="auto">
+          <SidebarNav onNavigate={close} />
+        </AppShell.Section>
+        <AppShell.Section
+          pt="sm"
+          mt="sm"
+          style={{ borderTop: '1px solid var(--mantine-color-default-border)' }}
+        >
+          <Button
+            variant="light"
+            color="red"
+            fullWidth
+            justify="flex-start"
+            leftSection={<IconLogout size={18} stroke={1.7} />}
+            loading={loggingOut}
+            onClick={handleLogout}
+          >
+            Log Out
+          </Button>
+        </AppShell.Section>
       </AppShell.Navbar>
 
       <AppShell.Main>

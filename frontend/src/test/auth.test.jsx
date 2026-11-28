@@ -14,6 +14,7 @@ vi.mock('../services/authService', () => ({
     login: vi.fn(),
     register: vi.fn(),
     logout: vi.fn(),
+    logoutAll: vi.fn(),
     refresh: vi.fn(),
     me: vi.fn(),
   },
@@ -143,6 +144,35 @@ describe('Authentication, Registration, Logout & Route Protection', () => {
     expect(await screen.findByText(/welcome, jane doe/i)).toBeInTheDocument();
   });
 
+  it('redirects pending_verification registration to login without creating an authenticated session', async () => {
+    const user = userEvent.setup();
+    authService.register.mockResolvedValue({
+      access_token: '',
+      token_type: 'None',
+      user: {
+        id: '22',
+        first_name: 'Pending',
+        last_name: 'User',
+        email: 'pending@example.com',
+        status: 'pending_verification',
+        roles: [{ id: 'r4', name: 'User' }],
+      },
+      permissions: ['profile.read'],
+    });
+
+    renderWithProviders(<AppRoutes />, { initialEntries: ['/register'], initialSession: null });
+
+    await user.type(await screen.findByLabelText(/first name/i), 'Pending');
+    await user.type(screen.getByLabelText(/last name/i), 'User');
+    await user.type(screen.getByLabelText(/email address/i), 'pending@example.com');
+    await user.type(screen.getByLabelText(/^password/i), 'StrongPass123!');
+    await user.type(screen.getByLabelText(/confirm password/i), 'StrongPass123!');
+    await user.click(screen.getByRole('button', { name: /register/i }));
+
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+    expect(dashboardService.getStats).not.toHaveBeenCalled();
+  });
+
   it('redirects authenticated user lacking permission to forbidden page', async () => {
     const regularSession = {
       user: {
@@ -184,6 +214,33 @@ describe('Authentication, Registration, Logout & Route Protection', () => {
 
     await user.click(await screen.findByText('Alice Admin'));
     await user.click(await screen.findByText(/sign out/i));
+
+    await waitFor(() => {
+      expect(authService.logout).toHaveBeenCalled();
+    });
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+  });
+
+  it('logs out user from the bottom navigation bar button', async () => {
+    const user = userEvent.setup();
+    authService.logout.mockResolvedValue();
+
+    const session = {
+      user: {
+        id: '1',
+        first_name: 'Alice',
+        last_name: 'Admin',
+        email: 'alice@example.com',
+        status: 'active',
+        roles: [{ id: 'r1', name: 'User' }],
+      },
+      permissions: ['profile.read'],
+    };
+
+    renderWithProviders(<AppRoutes />, { initialEntries: ['/'], initialSession: session });
+
+    const logoutButton = await screen.findByRole('button', { name: /log out/i });
+    await user.click(logoutButton);
 
     await waitFor(() => {
       expect(authService.logout).toHaveBeenCalled();

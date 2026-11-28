@@ -37,8 +37,16 @@ pub struct ResolvedAccess {
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
+    role_ids: Vec<ObjectId>,
     access: ResolvedAccess,
     expires_at: Instant,
+}
+
+fn sorted_role_ids(role_ids: &[ObjectId]) -> Vec<ObjectId> {
+    let mut ids = role_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 const MAX_PERMISSION_CACHE_ENTRIES: usize = 10_000;
@@ -59,23 +67,12 @@ impl PermissionCache {
         }
     }
 
-    pub async fn resolve_user_access(
+    pub async fn resolve_user_access_uncached(
         &self,
-        user_id: ObjectId,
         role_ids: &[ObjectId],
         role_repo: &Arc<dyn RoleRepository>,
         permission_repo: &Arc<dyn PermissionRepository>,
     ) -> Result<ResolvedAccess, AppError> {
-        let start_generation = self.generation.load(Ordering::Acquire);
-        if !self.ttl.is_zero() {
-            let guard = self.entries.read().await;
-            if let Some(entry) = guard.get(&user_id)
-                && entry.expires_at > Instant::now()
-            {
-                return Ok(entry.access.clone());
-            }
-        }
-
         let roles = role_repo.find_by_ids(role_ids).await?;
         let mut role_names = HashSet::with_capacity(roles.len());
         let mut perm_ids: HashSet<ObjectId> = HashSet::new();
@@ -95,11 +92,35 @@ impl PermissionCache {
         let perms = permission_repo.find_by_ids(&perm_id_vec).await?;
         let permissions: HashSet<String> = perms.into_iter().map(|p| p.name).collect();
 
-        let access = ResolvedAccess {
+        Ok(ResolvedAccess {
             role_names,
             permissions,
             is_super_admin,
-        };
+        })
+    }
+
+    pub async fn resolve_user_access(
+        &self,
+        user_id: ObjectId,
+        role_ids: &[ObjectId],
+        role_repo: &Arc<dyn RoleRepository>,
+        permission_repo: &Arc<dyn PermissionRepository>,
+    ) -> Result<ResolvedAccess, AppError> {
+        let normalized_roles = sorted_role_ids(role_ids);
+        let start_generation = self.generation.load(Ordering::Acquire);
+        if !self.ttl.is_zero() {
+            let guard = self.entries.read().await;
+            if let Some(entry) = guard.get(&user_id)
+                && entry.expires_at > Instant::now()
+                && entry.role_ids == normalized_roles
+            {
+                return Ok(entry.access.clone());
+            }
+        }
+
+        let access = self
+            .resolve_user_access_uncached(&normalized_roles, role_repo, permission_repo)
+            .await?;
 
         // Only cache if no invalidation occurred while resolving from DB.
         if !self.ttl.is_zero() && self.generation.load(Ordering::Acquire) == start_generation {
@@ -120,6 +141,7 @@ impl PermissionCache {
                 guard.insert(
                     user_id,
                     CacheEntry {
+                        role_ids: normalized_roles,
                         access: access.clone(),
                         expires_at: now + self.ttl,
                     },
@@ -131,15 +153,15 @@ impl PermissionCache {
     }
 
     pub async fn invalidate_user(&self, user_id: ObjectId) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.entries.write().await;
         guard.remove(&user_id);
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     pub async fn invalidate_all(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.entries.write().await;
         guard.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 

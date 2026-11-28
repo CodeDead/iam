@@ -7,18 +7,21 @@ use uuid::Uuid;
 use crate::{common::errors::AppError, config::settings::JwtSettings, security::keys::JwtKeyPair};
 
 pub const ACCESS_TOKEN_TYPE: &str = "access";
+pub const JWT_LEEWAY_SECONDS: u64 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessTokenClaims {
     pub sub: String,
     pub iss: String,
     pub aud: String,
-    pub exp: usize,
-    pub iat: usize,
-    pub nbf: usize,
+    pub exp: u64,
+    pub iat: u64,
+    pub nbf: u64,
     pub jti: String,
     pub token_type: String,
     pub tv: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 #[derive(Clone)]
@@ -48,12 +51,30 @@ impl JwtService {
         user_id: ObjectId,
         token_version: u64,
     ) -> Result<(String, DateTime<Utc>), AppError> {
+        self.generate_access_token_internal(user_id, token_version, None)
+    }
+
+    pub fn generate_access_token_for_session(
+        &self,
+        user_id: ObjectId,
+        token_version: u64,
+        session_family_id: &str,
+    ) -> Result<(String, DateTime<Utc>), AppError> {
+        self.generate_access_token_internal(user_id, token_version, Some(session_family_id))
+    }
+
+    fn generate_access_token_internal(
+        &self,
+        user_id: ObjectId,
+        token_version: u64,
+        session_family_id: Option<&str>,
+    ) -> Result<(String, DateTime<Utc>), AppError> {
         let now = Utc::now();
         let expires_at = now + Duration::seconds(self.access_token_ttl);
 
-        let iat = usize::try_from(now.timestamp())
+        let iat = u64::try_from(now.timestamp())
             .map_err(|_| AppError::internal("Invalid current timestamp"))?;
-        let exp = usize::try_from(expires_at.timestamp())
+        let exp = u64::try_from(expires_at.timestamp())
             .map_err(|_| AppError::internal("Invalid expiration timestamp"))?;
 
         let claims = AccessTokenClaims {
@@ -66,6 +87,7 @@ impl JwtService {
             jti: Uuid::new_v4().to_string(),
             token_type: ACCESS_TOKEN_TYPE.to_string(),
             tv: token_version,
+            sid: session_family_id.map(ToString::to_string),
         };
 
         let header = Header::new(Algorithm::EdDSA);
@@ -81,7 +103,7 @@ impl JwtService {
         validation.set_audience(&[self.audience.as_str()]);
         validation.validate_exp = true;
         validation.validate_nbf = true;
-        validation.leeway = 5;
+        validation.leeway = JWT_LEEWAY_SECONDS;
 
         let token_data = decode::<AccessTokenClaims>(token, &self.keys.decoding, &validation)
             .map_err(|err| {

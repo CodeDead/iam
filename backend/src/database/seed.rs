@@ -4,10 +4,13 @@ use std::{
 };
 
 use mongodb::bson::{DateTime as BsonDateTime, oid::ObjectId};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
-    common::{errors::AppError, validation::normalize_email},
+    common::{
+        errors::AppError,
+        validation::{normalize_email, validate_password_strength},
+    },
     config::settings::BootstrapSettings,
     repository::{
         permission::{dao::permission::Permission, permission_repository::PermissionRepository},
@@ -111,9 +114,14 @@ pub async fn seed_system_rbac(
                 }
                 Err(AppError::Conflict { .. }) => {
                     // Concurrent multi-replica startup race: re-fetch the winning record.
-                    if let Some(existing) = permission_repo.find_by_name(&name).await? {
-                        perm_map.insert(name, existing.id);
-                    }
+                    let existing = permission_repo.find_by_name(&name).await?.ok_or_else(|| {
+                        AppError::internal(format!(
+                            "Permission '{name}' missing after duplicate-key conflict"
+                        ))
+                    })?;
+                    // Treat raced system permissions as newly seeded so all replicas reconcile them.
+                    newly_created_perms.insert(existing.id);
+                    perm_map.insert(name, existing.id);
                 }
                 Err(err) => return Err(err),
             }
@@ -189,21 +197,22 @@ pub async fn seed_system_rbac(
     let mut super_admin_role_id: Option<ObjectId> = None;
 
     for (name, description, permissions) in role_defs {
-        let role_id = if let Some(mut existing) = role_repo.find_by_name(name).await? {
-            if !newly_created_perms.is_empty() {
-                let mut added = false;
-                for perm_id in &permissions {
-                    if newly_created_perms.contains(perm_id)
-                        && !existing.permissions.contains(perm_id)
-                    {
-                        existing.permissions.push(*perm_id);
-                        added = true;
-                    }
-                }
-                if added {
-                    existing.updated_at = now;
-                    role_repo.update(&existing).await?;
-                }
+        let role_id = if let Some(existing) = role_repo.find_by_name(name).await? {
+            // Super Administrator must always retain every system permission (even across
+            // interrupted multi-replica upgrades). Other system roles only receive newly added
+            // permissions so intentional admin customizations are preserved.
+            let missing_perms: Vec<ObjectId> = permissions
+                .iter()
+                .copied()
+                .filter(|perm_id| {
+                    !existing.permissions.contains(perm_id)
+                        && (name == ROLE_SUPER_ADMIN || newly_created_perms.contains(perm_id))
+                })
+                .collect();
+            if !missing_perms.is_empty() {
+                role_repo
+                    .add_permissions(existing.id, &missing_perms, now)
+                    .await?;
             }
             existing.id
         } else {
@@ -242,7 +251,19 @@ pub async fn seed_system_rbac(
         let existing_super_admins = user_repo.count_active_users_with_role(sa_role_id).await?;
         if existing_super_admins == 0 {
             let email = normalize_email(&bootstrap.super_admin_email);
+            if !validator::ValidateEmail::validate_email(&email) {
+                return Err(AppError::Internal(format!(
+                    "BOOTSTRAP_SUPER_ADMIN_EMAIL '{}' is not a valid email address",
+                    bootstrap.super_admin_email
+                )));
+            }
             if user_repo.find_by_email(&email).await?.is_none() {
+                if let Err(err) = validate_password_strength(&bootstrap.super_admin_password) {
+                    return Err(AppError::Internal(format!(
+                        "BOOTSTRAP_SUPER_ADMIN_PASSWORD does not meet password strength requirements: {}",
+                        err.message.as_deref().unwrap_or("password is too weak")
+                    )));
+                }
                 let password_hash = hash_password(bootstrap.super_admin_password.clone()).await?;
                 let admin_user = User {
                     id: ObjectId::new(),
@@ -254,6 +275,8 @@ pub async fn seed_system_rbac(
                     email_verified: true,
                     roles: vec![sa_role_id],
                     token_version: 1,
+                    failed_login_attempts: 0,
+                    locked_until: None,
                     profile: UserProfileInfo::default(),
                     created_at: now,
                     updated_at: now,
@@ -268,6 +291,11 @@ pub async fn seed_system_rbac(
                     }
                     Err(err) => return Err(err),
                 }
+            } else {
+                warn!(
+                    email = %email,
+                    "No active Super Administrator exists, but BOOTSTRAP_SUPER_ADMIN_EMAIL already belongs to an existing account; skipping bootstrap"
+                );
             }
         }
     }

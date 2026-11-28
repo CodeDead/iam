@@ -2,6 +2,7 @@ import { lazy, Suspense } from 'react';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import RouteErrorBoundary from '../components/common/RouteErrorBoundary';
 import RouteFallback from '../components/common/RouteFallback';
+import { useAuth } from '../hooks/useAuth';
 import ProtectedRoute from './ProtectedRoute';
 
 const AuthLayout = lazy(() => import('../layouts/AuthLayout'));
@@ -21,6 +22,7 @@ const UsersPage = lazy(() => import('../features/users/UsersPage'));
 
 const AppRoutes = () => {
   const location = useLocation();
+  const { user } = useAuth();
 
   return (
     <RouteErrorBoundary resetKey={location.pathname}>
@@ -37,7 +39,7 @@ const AppRoutes = () => {
           <Route
             element={
               <ProtectedRoute>
-                <DashboardLayout />
+                <DashboardLayout key={user?.id || 'anonymous'} />
               </ProtectedRoute>
             }
           >

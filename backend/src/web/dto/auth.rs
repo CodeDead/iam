@@ -1,3 +1,5 @@
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -10,7 +12,7 @@ use crate::{
     web::dto::{organisations::UserOrganisationSummary, users::UserResponse},
 };
 
-#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+#[derive(Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterRequest {
     #[validate(custom(function = "validate_name_trimmed"))]
@@ -28,7 +30,20 @@ pub struct RegisterRequest {
     pub organisation_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+impl fmt::Debug for RegisterRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterRequest")
+            .field("first_name", &self.first_name)
+            .field("last_name", &self.last_name)
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("password_confirmation", &"[REDACTED]")
+            .field("organisation_name", &self.organisation_name)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoginRequest {
     #[validate(email(message = "Must be a valid email address"))]
@@ -37,7 +52,16 @@ pub struct LoginRequest {
     pub password: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshTokenRequest {
     #[serde(default)]
@@ -45,7 +69,18 @@ pub struct RefreshTokenRequest {
     pub refresh_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+impl fmt::Debug for RefreshTokenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshTokenRequest")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct AuthTokenResponse {
     pub access_token: String,
     pub token_type: String,
@@ -63,6 +98,30 @@ pub struct AuthTokenResponse {
     pub permissions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organisation: Option<UserOrganisationSummary>,
+}
+
+impl fmt::Debug for AuthTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthTokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field("expires_at", &self.expires_at)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("refresh_expires_in", &self.refresh_expires_in)
+            .field("refresh_expires_at", &self.refresh_expires_at)
+            .field(
+                "csrf_token",
+                &self.csrf_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("user", &self.user)
+            .field("permissions", &self.permissions)
+            .field("organisation", &self.organisation)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

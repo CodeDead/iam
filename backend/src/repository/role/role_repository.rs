@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    options::FindOptions,
+    options::{CountOptions, FindOneAndUpdateOptions, FindOptions, ReturnDocument},
 };
 
 use crate::{
@@ -29,8 +31,31 @@ pub trait RoleRepository: Send + Sync {
     async fn find_by_ids(&self, ids: &[ObjectId]) -> Result<Vec<Role>, AppError>;
     async fn find_by_name(&self, name: &str) -> Result<Option<Role>, AppError>;
     async fn find_by_permission_id(&self, permission_id: ObjectId) -> Result<Vec<Role>, AppError>;
+    async fn find_all_by_permission_id(
+        &self,
+        permission_id: ObjectId,
+    ) -> Result<Vec<Role>, AppError>;
     async fn find_all(&self, filter: &RoleFilter) -> Result<(Vec<Role>, u64), AppError>;
     async fn update(&self, role: &Role) -> Result<Role, AppError>;
+    async fn update_metadata(
+        &self,
+        id: ObjectId,
+        name: Option<String>,
+        description: Option<String>,
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError>;
+    async fn update_permissions(
+        &self,
+        id: ObjectId,
+        permissions: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError>;
+    async fn add_permissions(
+        &self,
+        id: ObjectId,
+        permissions: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<bool, AppError>;
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError>;
     async fn remove_permission_from_all_roles(
         &self,
@@ -77,6 +102,23 @@ impl RoleRepository for MongoRoleRepository {
     }
 
     async fn find_by_permission_id(&self, permission_id: ObjectId) -> Result<Vec<Role>, AppError> {
+        let options = FindOptions::builder()
+            .sort(doc! { "name": 1 })
+            .limit(500)
+            .build();
+        let cursor = self
+            .collection
+            .find(doc! { "permissions": permission_id })
+            .with_options(options)
+            .await?;
+        let roles: Vec<Role> = cursor.try_collect().await?;
+        Ok(roles)
+    }
+
+    async fn find_all_by_permission_id(
+        &self,
+        permission_id: ObjectId,
+    ) -> Result<Vec<Role>, AppError> {
         let cursor = self
             .collection
             .find(doc! { "permissions": permission_id })
@@ -101,7 +143,13 @@ impl RoleRepository for MongoRoleRepository {
             }
         }
 
-        let total = self.collection.count_documents(query.clone()).await?;
+        let query_timeout = Duration::from_secs(10);
+        let count_opts = CountOptions::builder().max_time(query_timeout).build();
+        let total = self
+            .collection
+            .count_documents(query.clone())
+            .with_options(count_opts)
+            .await?;
         let sort_field = match filter.sort_by.as_str() {
             "name" | "created_at" | "updated_at" | "is_system" => filter.sort_by.as_str(),
             _ => "name",
@@ -113,6 +161,7 @@ impl RoleRepository for MongoRoleRepository {
             .skip(filter.skip)
             .limit(limit)
             .sort(doc! { sort_field: sort_dir })
+            .max_time(query_timeout)
             .build();
 
         let cursor = self.collection.find(query).with_options(options).await?;
@@ -121,14 +170,93 @@ impl RoleRepository for MongoRoleRepository {
     }
 
     async fn update(&self, role: &Role) -> Result<Role, AppError> {
-        self.collection
+        let res = self
+            .collection
             .replace_one(doc! { "_id": role.id }, role)
             .await?;
+        if res.matched_count == 0 {
+            return Err(AppError::not_found("ROLE_NOT_FOUND", "Role not found"));
+        }
         Ok(role.clone())
     }
 
+    async fn update_metadata(
+        &self,
+        id: ObjectId,
+        name: Option<String>,
+        description: Option<String>,
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError> {
+        let mut set_doc = doc! { "updated_at": now };
+        if let Some(name) = name {
+            set_doc.insert("name", name);
+        }
+        if let Some(description) = description {
+            set_doc.insert("description", description);
+        }
+        let options = FindOneAndUpdateOptions::builder()
+            .return_document(ReturnDocument::After)
+            .build();
+        let updated = self
+            .collection
+            .find_one_and_update(doc! { "_id": id }, doc! { "$set": set_doc })
+            .with_options(options)
+            .await?;
+        Ok(updated)
+    }
+
+    async fn update_permissions(
+        &self,
+        id: ObjectId,
+        permissions: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError> {
+        let options = FindOneAndUpdateOptions::builder()
+            .return_document(ReturnDocument::After)
+            .build();
+        let updated = self
+            .collection
+            .find_one_and_update(
+                doc! { "_id": id },
+                doc! {
+                    "$set": {
+                        "permissions": permissions,
+                        "updated_at": now,
+                    }
+                },
+            )
+            .with_options(options)
+            .await?;
+        Ok(updated)
+    }
+
+    async fn add_permissions(
+        &self,
+        id: ObjectId,
+        permissions: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<bool, AppError> {
+        if permissions.is_empty() {
+            return Ok(false);
+        }
+        let res = self
+            .collection
+            .update_one(
+                doc! { "_id": id },
+                doc! {
+                    "$addToSet": { "permissions": { "$each": permissions } },
+                    "$set": { "updated_at": now },
+                },
+            )
+            .await?;
+        Ok(res.matched_count > 0)
+    }
+
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
-        let res = self.collection.delete_one(doc! { "_id": id }).await?;
+        let res = self
+            .collection
+            .delete_one(doc! { "_id": id, "is_system": false })
+            .await?;
         Ok(res.deleted_count > 0)
     }
 

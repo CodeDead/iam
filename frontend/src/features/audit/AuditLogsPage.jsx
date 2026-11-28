@@ -60,11 +60,17 @@ const ACTION_OPTIONS = [
   { value: 'user.deleted', label: 'user.deleted' },
   { value: 'profile.updated', label: 'profile.updated' },
   { value: 'profile.password_changed', label: 'profile.password_changed' },
+  {
+    value: 'profile.password_verification_failed',
+    label: 'profile.password_verification_failed',
+  },
   { value: 'profile.account_deleted', label: 'profile.account_deleted' },
   { value: 'auth.registered', label: 'auth.registered' },
   { value: 'auth.login', label: 'auth.login' },
   { value: 'auth.login_failed', label: 'auth.login_failed' },
+  { value: 'auth.account_locked', label: 'auth.account_locked' },
   { value: 'auth.logout', label: 'auth.logout' },
+  { value: 'auth.logout_all', label: 'auth.logout_all' },
   { value: 'auth.refresh_token_reused', label: 'auth.refresh_token_reused' },
   {
     value: 'auth.refresh_token_transport_mismatch',
@@ -77,7 +83,8 @@ function getActionBadgeColor(action = '') {
     action.endsWith('deleted') ||
     action.includes('reused') ||
     action.includes('mismatch') ||
-    action.endsWith('_failed')
+    action.endsWith('_failed') ||
+    action.endsWith('_locked')
   ) {
     return 'red';
   }
@@ -102,9 +109,15 @@ const AuditLogsPage = () => {
 
   const [search, setSearch] = useState('');
   const [debouncedSearch] = useDebouncedValue(search, 300);
+  const [prevDebouncedSearch, setPrevDebouncedSearch] = useState(debouncedSearch);
   const [resourceType, setResourceType] = useState('');
   const [actionFilter, setActionFilter] = useState('');
   const [page, setPage] = useState(1);
+
+  if (prevDebouncedSearch !== debouncedSearch) {
+    setPrevDebouncedSearch(debouncedSearch);
+    setPage(1);
+  }
 
   const [selectedEntry, setSelectedEntry] = useState(null);
 
@@ -125,6 +138,10 @@ const AuditLogsPage = () => {
           action: actionFilter,
         });
         if (active) {
+          if (page > 1 && res.total_pages < page) {
+            setPage(Math.max(1, res.total_pages));
+            return;
+          }
           setData(res);
           setError(null);
         }
@@ -166,7 +183,6 @@ const AuditLogsPage = () => {
             value={search}
             onChange={(e) => {
               setSearch(e.currentTarget.value);
-              setPage(1);
             }}
           />
           <Select

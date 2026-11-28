@@ -34,8 +34,8 @@ use crate::{
             role_repository::{RoleFilter, RoleRepository},
         },
         user::{
-            dao::user::{AccountStatus, User},
-            user_repository::{UserFilter, UserRepository},
+            dao::user::{AccountStatus, User, UserProfileInfo},
+            user_repository::{UserFilter, UserProfilePatch, UserRepository},
         },
     },
     security::{jwt::JwtService, keys::JwtKeyPair},
@@ -44,6 +44,21 @@ use crate::{
 #[derive(Default)]
 pub struct InMemoryUserRepository {
     users: RwLock<HashMap<ObjectId, User>>,
+}
+
+fn apply_profile_patch(profile: &mut UserProfileInfo, patch: UserProfilePatch) {
+    if let Some(phone) = patch.phone {
+        profile.phone = phone;
+    }
+    if let Some(job_title) = patch.job_title {
+        profile.job_title = job_title;
+    }
+    if let Some(department) = patch.department {
+        profile.department = department;
+    }
+    if let Some(bio) = patch.bio {
+        profile.bio = bio;
+    }
 }
 
 #[async_trait]
@@ -170,26 +185,209 @@ impl UserRepository for InMemoryUserRepository {
                 "Email already exists",
             ));
         }
-        if guard.contains_key(&user.id) {
-            guard.insert(user.id, user.clone());
+        if !guard.contains_key(&user.id) {
+            return Err(AppError::not_found("USER_NOT_FOUND", "User not found"));
         }
+        guard.insert(user.id, user.clone());
         Ok(user.clone())
+    }
+
+    async fn update_profile_fields(
+        &self,
+        id: ObjectId,
+        first_name: Option<String>,
+        last_name: Option<String>,
+        email: Option<String>,
+        require_email_verification: bool,
+        profile: Option<UserProfilePatch>,
+        now: BsonDateTime,
+    ) -> Result<Option<User>, AppError> {
+        let mut guard = self.users.write().await;
+        if let Some(ref new_email) = email
+            && guard.values().any(|u| u.id != id && u.email == *new_email)
+        {
+            return Err(AppError::conflict(
+                "DUPLICATE_RESOURCE",
+                "Email already exists",
+            ));
+        }
+        let Some(user) = guard.get_mut(&id) else {
+            return Ok(None);
+        };
+        if user.status != AccountStatus::Active {
+            return Ok(None);
+        }
+        if let Some(first_name) = first_name {
+            user.first_name = first_name;
+        }
+        if let Some(last_name) = last_name {
+            user.last_name = last_name;
+        }
+        if let Some(email) = email {
+            user.email = email;
+            user.email_verified = false;
+            user.failed_login_attempts = 0;
+            user.locked_until = None;
+            user.token_version = user.token_version.saturating_add(1);
+            if require_email_verification {
+                user.status = AccountStatus::PendingVerification;
+            }
+        }
+        if let Some(patch) = profile {
+            apply_profile_patch(&mut user.profile, patch);
+        }
+        user.updated_at = now;
+        Ok(Some(user.clone()))
+    }
+
+    async fn update_admin_fields(
+        &self,
+        id: ObjectId,
+        first_name: Option<String>,
+        last_name: Option<String>,
+        email: Option<String>,
+        email_verified: Option<bool>,
+        status: Option<AccountStatus>,
+        bump_token_version: bool,
+        profile: Option<UserProfilePatch>,
+        now: BsonDateTime,
+    ) -> Result<Option<User>, AppError> {
+        let mut guard = self.users.write().await;
+        if let Some(ref new_email) = email
+            && guard.values().any(|u| u.id != id && u.email == *new_email)
+        {
+            return Err(AppError::conflict(
+                "DUPLICATE_RESOURCE",
+                "Email already exists",
+            ));
+        }
+        let Some(user) = guard.get_mut(&id) else {
+            return Ok(None);
+        };
+        if let Some(first_name) = first_name {
+            user.first_name = first_name;
+        }
+        if let Some(last_name) = last_name {
+            user.last_name = last_name;
+        }
+        if let Some(email) = email {
+            user.email = email;
+        }
+        if let Some(email_verified) = email_verified {
+            user.email_verified = email_verified;
+        }
+        if let Some(status) = status {
+            user.status = status;
+        }
+        if bump_token_version {
+            user.token_version = user.token_version.saturating_add(1);
+        }
+        if let Some(patch) = profile {
+            apply_profile_patch(&mut user.profile, patch);
+        }
+        user.updated_at = now;
+        Ok(Some(user.clone()))
+    }
+
+    async fn update_status(
+        &self,
+        id: ObjectId,
+        status: AccountStatus,
+        bump_token_version: bool,
+        now: BsonDateTime,
+    ) -> Result<Option<User>, AppError> {
+        let mut guard = self.users.write().await;
+        let Some(user) = guard.get_mut(&id) else {
+            return Ok(None);
+        };
+        user.status = status;
+        if status == AccountStatus::Active {
+            user.failed_login_attempts = 0;
+            user.locked_until = None;
+        }
+        if bump_token_version {
+            user.token_version = user.token_version.saturating_add(1);
+        }
+        user.updated_at = now;
+        Ok(Some(user.clone()))
+    }
+
+    async fn update_roles(
+        &self,
+        id: ObjectId,
+        roles: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<Option<User>, AppError> {
+        let mut guard = self.users.write().await;
+        let Some(user) = guard.get_mut(&id) else {
+            return Ok(None);
+        };
+        user.roles = roles.to_vec();
+        user.token_version = user.token_version.saturating_add(1);
+        user.updated_at = now;
+        Ok(Some(user.clone()))
+    }
+
+    async fn increment_token_version(
+        &self,
+        id: ObjectId,
+        now: BsonDateTime,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.users.write().await;
+        let Some(user) = guard.get_mut(&id) else {
+            return Ok(false);
+        };
+        user.token_version = user.token_version.saturating_add(1);
+        user.updated_at = now;
+        Ok(true)
     }
 
     async fn record_login(
         &self,
         id: ObjectId,
+        expected_token_version: u64,
         now: BsonDateTime,
     ) -> Result<Option<User>, AppError> {
         let mut guard = self.users.write().await;
         if let Some(user) = guard.get_mut(&id)
             && user.status == AccountStatus::Active
+            && user.token_version == expected_token_version
+            && !user.is_temporarily_locked(now)
         {
             user.last_login_at = Some(now);
+            user.failed_login_attempts = 0;
+            user.locked_until = None;
             user.updated_at = now;
             return Ok(Some(user.clone()));
         }
         Ok(None)
+    }
+
+    async fn record_failed_login(
+        &self,
+        id: ObjectId,
+        now: BsonDateTime,
+        max_attempts: u32,
+        lockout_until: BsonDateTime,
+    ) -> Result<Option<User>, AppError> {
+        let mut guard = self.users.write().await;
+        let Some(user) = guard.get_mut(&id) else {
+            return Ok(None);
+        };
+        let expired_prior_lockout = user
+            .locked_until
+            .is_some_and(|until| until.timestamp_millis() <= now.timestamp_millis());
+        if expired_prior_lockout {
+            user.failed_login_attempts = 1;
+            user.locked_until = None;
+        } else {
+            user.failed_login_attempts = user.failed_login_attempts.saturating_add(1);
+        }
+        if max_attempts > 0 && user.failed_login_attempts >= max_attempts {
+            user.locked_until = Some(lockout_until);
+        }
+        user.updated_at = now;
+        Ok(Some(user.clone()))
     }
 
     async fn update_password(
@@ -203,6 +401,8 @@ impl UserRepository for InMemoryUserRepository {
             && user.status == AccountStatus::Active
         {
             user.password_hash = password_hash.to_string();
+            user.failed_login_attempts = 0;
+            user.locked_until = None;
             user.token_version = user.token_version.saturating_add(1);
             user.updated_at = now;
             return Ok(true);
@@ -214,17 +414,48 @@ impl UserRepository for InMemoryUserRepository {
         Ok(self.users.write().await.remove(&id).is_some())
     }
 
-    async fn remove_role_from_all_users(&self, role_id: ObjectId) -> Result<(), AppError> {
+    async fn delete_if_active(&self, id: ObjectId) -> Result<bool, AppError> {
+        let mut guard = self.users.write().await;
+        if guard
+            .get(&id)
+            .is_some_and(|u| u.status == AccountStatus::Active)
+        {
+            guard.remove(&id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn remove_role_from_all_users(
+        &self,
+        role_id: ObjectId,
+        fallback_role_id: Option<ObjectId>,
+    ) -> Result<(), AppError> {
         let mut guard = self.users.write().await;
         let now = BsonDateTime::now();
         for user in guard.values_mut() {
-            let before = user.roles.len();
-            user.roles.retain(|r| *r != role_id);
-            if user.roles.len() != before {
-                user.updated_at = now;
+            if !user.roles.contains(&role_id) {
+                continue;
             }
+            user.roles.retain(|r| *r != role_id);
+            if user.roles.is_empty()
+                && let Some(fallback_id) = fallback_role_id
+            {
+                user.roles.push(fallback_id);
+            }
+            user.updated_at = now;
         }
         Ok(())
+    }
+
+    async fn count_users_with_only_role(&self, role_id: ObjectId) -> Result<u64, AppError> {
+        Ok(self
+            .users
+            .read()
+            .await
+            .values()
+            .filter(|u| u.roles.len() == 1 && u.roles[0] == role_id)
+            .count() as u64)
     }
 
     async fn count_active_users_with_role(&self, role_id: ObjectId) -> Result<u64, AppError> {
@@ -324,6 +555,23 @@ impl RoleRepository for InMemoryRoleRepository {
     }
 
     async fn find_by_permission_id(&self, permission_id: ObjectId) -> Result<Vec<Role>, AppError> {
+        let mut roles: Vec<Role> = self
+            .roles
+            .read()
+            .await
+            .values()
+            .filter(|r| r.permissions.contains(&permission_id))
+            .cloned()
+            .collect();
+        roles.sort_by(|a, b| a.name.cmp(&b.name));
+        roles.truncate(500);
+        Ok(roles)
+    }
+
+    async fn find_all_by_permission_id(
+        &self,
+        permission_id: ObjectId,
+    ) -> Result<Vec<Role>, AppError> {
         Ok(self
             .roles
             .read()
@@ -381,14 +629,83 @@ impl RoleRepository for InMemoryRoleRepository {
 
     async fn update(&self, role: &Role) -> Result<Role, AppError> {
         let mut guard = self.roles.write().await;
-        if guard.contains_key(&role.id) {
-            guard.insert(role.id, role.clone());
+        if !guard.contains_key(&role.id) {
+            return Err(AppError::not_found("ROLE_NOT_FOUND", "Role not found"));
         }
+        guard.insert(role.id, role.clone());
         Ok(role.clone())
     }
 
+    async fn update_metadata(
+        &self,
+        id: ObjectId,
+        name: Option<String>,
+        description: Option<String>,
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError> {
+        let mut guard = self.roles.write().await;
+        if let Some(ref new_name) = name
+            && guard.values().any(|r| r.id != id && r.name == *new_name)
+        {
+            return Err(AppError::conflict(
+                "DUPLICATE_RESOURCE",
+                "Role already exists",
+            ));
+        }
+        let Some(role) = guard.get_mut(&id) else {
+            return Ok(None);
+        };
+        if let Some(name) = name {
+            role.name = name;
+        }
+        if let Some(description) = description {
+            role.description = description;
+        }
+        role.updated_at = now;
+        Ok(Some(role.clone()))
+    }
+
+    async fn update_permissions(
+        &self,
+        id: ObjectId,
+        permissions: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<Option<Role>, AppError> {
+        let mut guard = self.roles.write().await;
+        let Some(role) = guard.get_mut(&id) else {
+            return Ok(None);
+        };
+        role.permissions = permissions.to_vec();
+        role.updated_at = now;
+        Ok(Some(role.clone()))
+    }
+
+    async fn add_permissions(
+        &self,
+        id: ObjectId,
+        permissions: &[ObjectId],
+        now: BsonDateTime,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.roles.write().await;
+        let Some(role) = guard.get_mut(&id) else {
+            return Ok(false);
+        };
+        for &perm_id in permissions {
+            if !role.permissions.contains(&perm_id) {
+                role.permissions.push(perm_id);
+            }
+        }
+        role.updated_at = now;
+        Ok(true)
+    }
+
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
-        Ok(self.roles.write().await.remove(&id).is_some())
+        let mut guard = self.roles.write().await;
+        if guard.get(&id).is_some_and(|r| !r.is_system) {
+            guard.remove(&id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn remove_permission_from_all_roles(
@@ -517,14 +834,53 @@ impl PermissionRepository for InMemoryPermissionRepository {
 
     async fn update(&self, permission: &Permission) -> Result<Permission, AppError> {
         let mut guard = self.permissions.write().await;
-        if guard.contains_key(&permission.id) {
-            guard.insert(permission.id, permission.clone());
+        if !guard.contains_key(&permission.id) {
+            return Err(AppError::not_found(
+                "PERMISSION_NOT_FOUND",
+                "Permission not found",
+            ));
         }
+        guard.insert(permission.id, permission.clone());
         Ok(permission.clone())
     }
 
+    async fn update_fields(
+        &self,
+        id: ObjectId,
+        name: &str,
+        resource: &str,
+        action: &str,
+        description: &str,
+        now: BsonDateTime,
+    ) -> Result<Option<Permission>, AppError> {
+        let mut guard = self.permissions.write().await;
+        if guard.values().any(|p| p.id != id && p.name == name) {
+            return Err(AppError::conflict(
+                "DUPLICATE_RESOURCE",
+                "Permission already exists",
+            ));
+        }
+        let Some(perm) = guard.get_mut(&id) else {
+            return Ok(None);
+        };
+        if perm.is_system {
+            return Ok(None);
+        }
+        perm.name = name.to_string();
+        perm.resource = resource.to_string();
+        perm.action = action.to_string();
+        perm.description = description.to_string();
+        perm.updated_at = now;
+        Ok(Some(perm.clone()))
+    }
+
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
-        Ok(self.permissions.write().await.remove(&id).is_some())
+        let mut guard = self.permissions.write().await;
+        if guard.get(&id).is_some_and(|p| !p.is_system) {
+            guard.remove(&id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn count_all(&self) -> Result<u64, AppError> {
@@ -557,6 +913,7 @@ impl PermissionRepository for InMemoryPermissionRepository {
 #[derive(Default)]
 pub struct InMemoryRefreshTokenRepository {
     tokens: RwLock<HashMap<String, RefreshToken>>,
+    revoked_jtis: RwLock<HashMap<String, i64>>,
 }
 
 #[async_trait]
@@ -702,6 +1059,39 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
                     && t.expires_at.timestamp_millis() > now_ms
             })
             .count() as u64)
+    }
+
+    async fn revoke_access_token_jti(
+        &self,
+        jti: &str,
+        expires_at: BsonDateTime,
+    ) -> Result<(), AppError> {
+        self.revoked_jtis
+            .write()
+            .await
+            .insert(jti.to_string(), expires_at.timestamp_millis());
+        Ok(())
+    }
+
+    async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, AppError> {
+        self.is_access_token_or_session_revoked(jti, None).await
+    }
+
+    async fn is_access_token_or_session_revoked(
+        &self,
+        jti: &str,
+        session_family_id: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let guard = self.revoked_jtis.read().await;
+        if guard.contains_key(jti) {
+            return Ok(true);
+        }
+        if let Some(sid) = session_family_id
+            && guard.contains_key(&format!("sid:{sid}"))
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -861,6 +1251,7 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
             if matches!(
                 entry.action.as_str(),
                 "auth.login_failed"
+                    | "auth.account_locked"
                     | "auth.refresh_token_reused"
                     | "auth.refresh_token_transport_mismatch"
             ) {
@@ -958,6 +1349,46 @@ impl OrganisationRepository for InMemoryOrganisationRepository {
         Ok(items)
     }
 
+    async fn count_active_owned_by_user(&self, user_id: ObjectId) -> Result<u64, AppError> {
+        let count = self
+            .organisations
+            .read()
+            .await
+            .values()
+            .filter(|o| {
+                o.members.iter().any(|m| {
+                    m.user_id == user_id
+                        && m.role
+                            == crate::repository::organisation::dao::organisation::OrganisationMemberRole::Owner
+                        && m.status == OrganisationMemberStatus::Active
+                })
+            })
+            .count() as u64;
+        Ok(count)
+    }
+
+    async fn find_active_owned_by_user(
+        &self,
+        user_id: ObjectId,
+    ) -> Result<Vec<Organisation>, AppError> {
+        let items: Vec<Organisation> = self
+            .organisations
+            .read()
+            .await
+            .values()
+            .filter(|o| {
+                o.members.iter().any(|m| {
+                    m.user_id == user_id
+                        && m.role
+                            == crate::repository::organisation::dao::organisation::OrganisationMemberRole::Owner
+                        && m.status == OrganisationMemberStatus::Active
+                })
+            })
+            .cloned()
+            .collect();
+        Ok(items)
+    }
+
     async fn find_all(
         &self,
         filter: &OrganisationFilter,
@@ -1034,6 +1465,22 @@ impl OrganisationRepository for InMemoryOrganisationRepository {
 
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
         Ok(self.organisations.write().await.remove(&id).is_some())
+    }
+
+    async fn delete_if_version(
+        &self,
+        id: ObjectId,
+        expected_version: u64,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.organisations.write().await;
+        if guard
+            .get(&id)
+            .is_some_and(|org| org.version == expected_version)
+        {
+            guard.remove(&id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn remove_member_from_all_organisations(

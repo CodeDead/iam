@@ -151,6 +151,24 @@ async fn authenticate_request(req: &ServiceRequest) -> Result<AuthenticatedUser,
         AppError::unauthorized("INVALID_SESSION", "Authenticated user no longer exists")
     })?;
 
+    if user.token_version != claims.tv {
+        return Err(AppError::unauthorized(
+            "SESSION_REVOKED",
+            "Authentication session has been revoked; please sign in again",
+        ));
+    }
+
+    if state
+        .refresh_token_repo
+        .is_access_token_or_session_revoked(&claims.jti, claims.sid.as_deref())
+        .await?
+    {
+        return Err(AppError::unauthorized(
+            "SESSION_REVOKED",
+            "Authentication token has been revoked; please sign in again",
+        ));
+    }
+
     if user.status != AccountStatus::Active {
         return Err(AppError::forbidden(
             "ACCOUNT_INACTIVE",
@@ -158,13 +176,6 @@ async fn authenticate_request(req: &ServiceRequest) -> Result<AuthenticatedUser,
                 "Account is currently {} and cannot access the API",
                 user.status.as_str()
             ),
-        ));
-    }
-
-    if user.token_version != claims.tv {
-        return Err(AppError::unauthorized(
-            "SESSION_REVOKED",
-            "Authentication session has been revoked; please sign in again",
         ));
     }
 

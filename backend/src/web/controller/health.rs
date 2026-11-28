@@ -40,7 +40,7 @@ pub async fn liveness() -> HttpResponse {
 )]
 pub async fn readiness(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     if let Some(ref db) = state.mongodb
-        && db.ping().await.is_err()
+        && db.ping_cached().await.is_err()
     {
         return Err(AppError::service_unavailable(
             "DATABASE_UNAVAILABLE",

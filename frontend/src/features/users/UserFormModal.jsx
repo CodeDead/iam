@@ -111,12 +111,18 @@ const UserFormModal = ({
             <TextInput label="Last name" required {...form.getInputProps('last_name')} />
           </Group>
 
-          <TextInput label="Email address" required {...form.getInputProps('email')} />
+          <TextInput
+            label="Email address"
+            autoComplete="off"
+            required
+            {...form.getInputProps('email')}
+          />
 
           {!isEditing && (
             <>
               <PasswordInput
                 label="Initial password"
+                autoComplete="new-password"
                 required
                 description="Min 8 chars with uppercase, lowercase, digit, and special character"
                 {...form.getInputProps('password')}

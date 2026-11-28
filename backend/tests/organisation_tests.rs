@@ -1276,4 +1276,147 @@ async fn organisation_initial_owner_security_and_user_memberships_work() {
     assert!(after_org.version > before_org.version);
     // Attempting to save the stale snapshot before Frank's deletion must fail with 409
     assert!(state.organisation_repo.update(&before_org).await.is_err());
+
+    // 9. Version-guarded deletion refuses stale version and succeeds with current version
+    assert!(
+        !state
+            .organisation_repo
+            .delete_if_version(org_oid, before_org.version)
+            .await
+            .unwrap()
+    );
+    assert!(
+        state
+            .organisation_repo
+            .delete_if_version(org_oid, after_org.version)
+            .await
+            .unwrap()
+    );
+}
+
+#[actix_web::test]
+async fn org_read_without_users_read_redacts_member_pii() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let sa_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let sa_token = test::read_body_json::<Value, _>(sa_login).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create a custom role with ONLY organisations.read (no users.read)
+    let org_read_perm_id = state
+        .permission_repo
+        .find_by_name("organisations.read")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_hex();
+    let create_role = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "Org Directory Viewer",
+                "description": "Can inspect organisation counts without user PII",
+                "permission_ids": [org_read_perm_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_role.status(), StatusCode::CREATED);
+    let viewer_role_id = test::read_body_json::<Value, _>(create_role).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_viewer = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "first_name": "Dir",
+                "last_name": "Viewer",
+                "email": "dirviewer@test.local",
+                "password": "StrongPassword123!",
+                "role_ids": [viewer_role_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_viewer.status(), StatusCode::CREATED);
+
+    // Register another user with an org
+    let owner_reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Private",
+                "last_name": "Founder",
+                "email": "private-founder@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!",
+                "organisation_name": "Stealth Co"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(owner_reg.status(), StatusCode::CREATED);
+    let stealth_id =
+        test::read_body_json::<Value, _>(owner_reg).await["data"]["organisation"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    let viewer_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "dirviewer@test.local",
+                "password": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let viewer_token = test::read_body_json::<Value, _>(viewer_login).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Viewer lacks users.read and does not manage Stealth Co -> email/first_name/last_name omitted
+    let get_org = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("/api/v1/organisations/{stealth_id}"))
+            .insert_header(("Authorization", format!("Bearer {viewer_token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(get_org.status(), StatusCode::OK);
+    let org_body: Value = test::read_body_json(get_org).await;
+    let member = &org_body["data"]["members"][0];
+    assert!(member.get("email").is_none());
+    assert!(member.get("first_name").is_none());
+    assert!(member.get("last_name").is_none());
+    assert_eq!(member["role"], "owner");
+    assert_eq!(member["status"], "active");
 }

@@ -21,7 +21,7 @@ export function formatUserName(user) {
 }
 
 export function groupPermissionsByResource(permissions) {
-  const groups = {};
+  const groups = Object.create(null);
   for (const perm of permissions || []) {
     const key = perm.resource || 'other';
     if (!groups[key]) {
@@ -33,7 +33,7 @@ export function groupPermissionsByResource(permissions) {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([resource, items]) => ({
       resource,
-      items: items.sort((a, b) => a.action.localeCompare(b.action)),
+      items: items.sort((a, b) => String(a.action || '').localeCompare(String(b.action || ''))),
     }));
 }
 

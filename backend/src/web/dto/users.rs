@@ -1,3 +1,5 @@
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -6,10 +8,16 @@ use validator::Validate;
 use crate::{
     common::{
         pagination::SortOrder,
-        validation::{validate_name_trimmed, validate_password_strength},
+        validation::{
+            validate_bio_chars, validate_name_trimmed, validate_no_control_chars,
+            validate_password_strength,
+        },
     },
     database::mongodb::bson_dt_to_chrono,
-    repository::user::dao::user::{AccountStatus, User, UserProfileInfo},
+    repository::user::{
+        dao::user::{AccountStatus, User, UserProfileInfo},
+        user_repository::UserProfilePatch,
+    },
     web::dto::roles::RoleSummary,
 };
 
@@ -53,7 +61,7 @@ impl UserResponse {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+#[derive(Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateUserRequest {
     #[validate(custom(function = "validate_name_trimmed"))]
@@ -75,6 +83,21 @@ pub struct CreateUserRequest {
     pub profile: Option<UserProfileUpdateDto>,
 }
 
+impl fmt::Debug for CreateUserRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateUserRequest")
+            .field("first_name", &self.first_name)
+            .field("last_name", &self.last_name)
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("email_verified", &self.email_verified)
+            .field("role_ids", &self.role_ids)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateUserRequest {
@@ -88,28 +111,121 @@ pub struct UpdateUserRequest {
     pub profile: Option<UserProfileUpdateDto>,
 }
 
-#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UserProfileUpdateDto {
-    #[validate(length(max = 32, message = "Phone number must be at most 32 characters"))]
-    pub phone: Option<String>,
-    #[validate(length(max = 100, message = "Job title must be at most 100 characters"))]
-    pub job_title: Option<String>,
-    #[validate(length(max = 100, message = "Department must be at most 100 characters"))]
-    pub department: Option<String>,
-    #[validate(length(max = 500, message = "Bio must be at most 500 characters"))]
-    pub bio: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    #[schema(value_type = Option<String>)]
+    pub phone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    #[schema(value_type = Option<String>)]
+    pub job_title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    #[schema(value_type = Option<String>)]
+    pub department: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    #[schema(value_type = Option<String>)]
+    pub bio: Option<Option<String>>,
+}
+
+fn validate_optional_profile_field(
+    errors: &mut validator::ValidationErrors,
+    field: &'static str,
+    value: Option<&str>,
+    max_chars: usize,
+    length_msg: &'static str,
+    char_validator: fn(&str) -> Result<(), validator::ValidationError>,
+) {
+    let Some(val) = value else {
+        return;
+    };
+    if val.chars().count() > max_chars {
+        let mut err = validator::ValidationError::new("length");
+        err.message = Some(length_msg.into());
+        errors.add(field, err);
+    }
+    if let Err(err) = char_validator(val) {
+        errors.add(field, err);
+    }
+}
+
+impl Validate for UserProfileUpdateDto {
+    fn validate(&self) -> Result<(), validator::ValidationErrors> {
+        let mut errors = validator::ValidationErrors::new();
+        validate_optional_profile_field(
+            &mut errors,
+            "phone",
+            self.phone.as_ref().and_then(|v| v.as_deref()),
+            32,
+            "Phone number must be at most 32 characters",
+            validate_no_control_chars,
+        );
+        validate_optional_profile_field(
+            &mut errors,
+            "job_title",
+            self.job_title.as_ref().and_then(|v| v.as_deref()),
+            100,
+            "Job title must be at most 100 characters",
+            validate_no_control_chars,
+        );
+        validate_optional_profile_field(
+            &mut errors,
+            "department",
+            self.department.as_ref().and_then(|v| v.as_deref()),
+            100,
+            "Department must be at most 100 characters",
+            validate_no_control_chars,
+        );
+        validate_optional_profile_field(
+            &mut errors,
+            "bio",
+            self.bio.as_ref().and_then(|v| v.as_deref()),
+            500,
+            "Bio must be at most 500 characters",
+            validate_bio_chars,
+        );
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+fn clean_patch_field(field: Option<Option<String>>) -> Option<Option<String>> {
+    field.map(|inner| {
+        inner
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+impl UserProfileUpdateDto {
+    pub fn into_patch(self) -> UserProfilePatch {
+        UserProfilePatch {
+            phone: clean_patch_field(self.phone),
+            job_title: clean_patch_field(self.job_title),
+            department: clean_patch_field(self.department),
+            bio: clean_patch_field(self.bio),
+        }
+    }
 }
 
 impl From<UserProfileUpdateDto> for UserProfileInfo {
     fn from(dto: UserProfileUpdateDto) -> Self {
-        let clean =
-            |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let patch = dto.into_patch();
         Self {
-            phone: clean(dto.phone),
-            job_title: clean(dto.job_title),
-            department: clean(dto.department),
-            bio: clean(dto.bio),
+            phone: patch.phone.flatten(),
+            job_title: patch.job_title.flatten(),
+            department: patch.department.flatten(),
+            bio: patch.bio.flatten(),
         }
     }
 }

@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use mongodb::{
@@ -6,6 +9,7 @@ use mongodb::{
     bson::{DateTime as BsonDateTime, Document, doc},
     options::{ClientOptions, Collation, CollationStrength, IndexOptions},
 };
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
 use crate::{
@@ -13,18 +17,24 @@ use crate::{
     config::settings::MongoDbSettings,
     repository::{
         audit::audit_log_repository::AUDIT_LOGS_COLLECTION,
-        auth::refresh_token_repository::REFRESH_TOKENS_COLLECTION,
+        auth::refresh_token_repository::{
+            REFRESH_TOKENS_COLLECTION, REVOKED_ACCESS_TOKENS_COLLECTION,
+        },
         organisation::organisation_repository::ORGANISATIONS_COLLECTION,
         permission::permission_repository::PERMISSIONS_COLLECTION,
-        role::role_repository::ROLES_COLLECTION, user::user_repository::USERS_COLLECTION,
+        role::role_repository::ROLES_COLLECTION,
+        user::user_repository::USERS_COLLECTION,
     },
 };
+
+const READINESS_PING_CACHE_TTL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct MongoDb {
     pub client: Client,
     pub database: Database,
     pub supports_transactions: bool,
+    last_ping: Arc<AsyncMutex<Option<(Instant, bool)>>>,
 }
 
 impl MongoDb {
@@ -36,6 +46,8 @@ impl MongoDb {
         let mut client_options = ClientOptions::parse(&settings.uri).await?;
         client_options.max_pool_size = Some(settings.max_pool_size);
         client_options.min_pool_size = Some(settings.min_pool_size);
+        client_options.connect_timeout = Some(Duration::from_secs(5));
+        client_options.server_selection_timeout = Some(Duration::from_secs(5));
         client_options.app_name = Some("auth-backend".to_string());
 
         let client = Client::with_options(client_options)?;
@@ -59,6 +71,7 @@ impl MongoDb {
             client,
             database,
             supports_transactions,
+            last_ping: Arc::new(AsyncMutex::new(Some((Instant::now(), true)))),
         };
         mongo
             .ensure_indexes(audit_log_retention_days, revoked_token_retention_seconds)
@@ -69,6 +82,30 @@ impl MongoDb {
     pub async fn ping(&self) -> Result<(), AppError> {
         self.database.run_command(doc! { "ping": 1 }).await?;
         Ok(())
+    }
+
+    /// Cached readiness ping (1s TTL) serialized under an async mutex so concurrent
+    /// `/health/ready` requests cannot stampede MongoDB during outages.
+    pub async fn ping_cached(&self) -> Result<(), AppError> {
+        let mut guard = self.last_ping.lock().await;
+        let now = Instant::now();
+        if let Some((checked_at, ok)) = *guard
+            && now.duration_since(checked_at) < READINESS_PING_CACHE_TTL
+        {
+            return if ok {
+                Ok(())
+            } else {
+                Err(AppError::service_unavailable(
+                    "DATABASE_UNAVAILABLE",
+                    "Database readiness check failed",
+                ))
+            };
+        }
+
+        let res = self.ping().await;
+        let ok = res.is_ok();
+        *guard = Some((Instant::now(), ok));
+        res
     }
 
     pub async fn ensure_indexes(
@@ -102,6 +139,14 @@ impl MongoDb {
                     .options(
                         IndexOptions::builder()
                             .name("roles_idx".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "roles": 1, "status": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("roles_status_idx".to_string())
                             .build(),
                     )
                     .build(),
@@ -267,6 +312,33 @@ impl MongoDb {
             let _ = refresh_tokens.drop_index("revoked_at_ttl").await;
         }
 
+        // Revoked access token JTI denylist collection (auto-expires at JWT exp)
+        let revoked_access_tokens = self
+            .database
+            .collection::<Document>(REVOKED_ACCESS_TOKENS_COLLECTION);
+        revoked_access_tokens
+            .create_indexes(vec![
+                IndexModel::builder()
+                    .keys(doc! { "jti": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .unique(true)
+                            .name("jti_unique".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "expires_at": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .expire_after(Duration::from_secs(0))
+                            .name("revoked_jti_expires_at_ttl".to_string())
+                            .build(),
+                    )
+                    .build(),
+            ])
+            .await?;
+
         // Organisations collection indexes
         let organisations = self
             .database
@@ -299,6 +371,14 @@ impl MongoDb {
                             .build(),
                     )
                     .build(),
+                IndexModel::builder()
+                    .keys(doc! { "updated_at": -1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("org_updated_at_desc".to_string())
+                            .build(),
+                    )
+                    .build(),
             ])
             .await?;
 
@@ -311,6 +391,22 @@ impl MongoDb {
                     .options(
                         IndexOptions::builder()
                             .name("audit_created_at_desc".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "created_at": -1, "_id": -1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("audit_created_at_id_desc".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "actor_email": 1, "created_at": -1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("audit_actor_email_created_at".to_string())
                             .build(),
                     )
                     .build(),

@@ -16,7 +16,7 @@ const RESOURCE_COLORS = {
 };
 
 function getResourceColor(resource) {
-  return RESOURCE_COLORS[resource] || 'gray';
+  return Object.hasOwn(RESOURCE_COLORS, resource) ? RESOURCE_COLORS[resource] : 'gray';
 }
 
 const ResourceBreakdownCard = ({ title, subtitle, items = [], badgeColor = 'teal' }) => {

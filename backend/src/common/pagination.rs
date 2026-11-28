@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 pub const DEFAULT_PAGE: u64 = 1;
-pub const MAX_PAGE: u64 = 100_000;
+pub const MAX_PAGE: u64 = 1_000;
 pub const DEFAULT_PAGE_SIZE: u64 = 20;
 pub const MAX_PAGE_SIZE: u64 = 100;
 

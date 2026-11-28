@@ -95,6 +95,26 @@ describe('Role Management & Grouped Permission Matrix', () => {
     expect(screen.getByText('Auditor')).toBeInTheDocument();
     expect(screen.queryByLabelText('Delete Super Administrator')).not.toBeInTheDocument();
     expect(screen.getByLabelText('Delete Auditor')).toBeInTheDocument();
+    // Non-Super-Admin users with roles.update must not see Edit on protected system roles
+    expect(screen.queryByLabelText('Edit Super Administrator')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Edit Auditor')).toBeInTheDocument();
+  });
+
+  it('shows edit button on system roles for Super Administrators', async () => {
+    const session = {
+      user: {
+        id: 'sa',
+        email: 'sa@example.com',
+        roles: [{ id: 'r1', name: 'Super Administrator' }],
+      },
+      permissions: ['roles.read', 'roles.update', 'permissions.read'],
+    };
+
+    renderWithProviders(<RolesPage />, { initialSession: session });
+
+    expect(await screen.findByText('Super Administrator')).toBeInTheDocument();
+    expect(screen.getByLabelText('Edit Super Administrator')).toBeInTheDocument();
+    expect(screen.getByLabelText('Edit Auditor')).toBeInTheDocument();
   });
 
   it('groups permissions by resource and supports toggling individual and group checkboxes', async () => {

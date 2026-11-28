@@ -16,7 +16,7 @@ import {
 } from '@mantine/core';
 import { useForm } from '@mantine/form';
 import { notifications } from '@mantine/notifications';
-import { IconBuilding, IconTrash } from '@tabler/icons-react';
+import { IconBuilding, IconLogout, IconTrash } from '@tabler/icons-react';
 import { Link, useNavigate } from 'react-router-dom';
 import ErrorAlert from '../../components/common/ErrorAlert';
 import PageHeader from '../../components/common/PageHeader';
@@ -31,7 +31,7 @@ import { formatDateTime } from '../../utils/formatters';
 const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9\s]).{8,128}$/;
 
 const ProfilePage = () => {
-  const { user, permissions, updateUser, logout, endSession } = useAuth();
+  const { user, permissions, updateUser, logoutAll, endSession } = useAuth();
   const { hasPermission, hasAnyPermission } = usePermissions();
   const navigate = useNavigate();
   const [profileError, setProfileError] = useState(null);
@@ -39,6 +39,7 @@ const ProfilePage = () => {
   const [deleteError, setDeleteError] = useState(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
+  const [revokingSessions, setRevokingSessions] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
   const canUpdateProfile = hasPermission('profile.update');
@@ -49,6 +50,7 @@ const ProfilePage = () => {
       first_name: user?.first_name || '',
       last_name: user?.last_name || '',
       email: user?.email || '',
+      current_password: '',
       phone: user?.profile?.phone || '',
       job_title: user?.profile?.job_title || '',
       department: user?.profile?.department || '',
@@ -58,8 +60,20 @@ const ProfilePage = () => {
       first_name: (v) => (v.trim().length > 0 ? null : 'First name is required'),
       last_name: (v) => (v.trim().length > 0 ? null : 'Last name is required'),
       email: (v) => (/^\S+@\S+\.\S+$/.test(v.trim()) ? null : 'Enter a valid email address'),
+      current_password: (v, vals) => {
+        const currentEmail = (user?.email || '').trim().toLowerCase();
+        const nextEmail = (vals.email || '').trim().toLowerCase();
+        if (currentEmail && nextEmail && nextEmail !== currentEmail && !v) {
+          return 'Current password is required to change your email address';
+        }
+        return null;
+      },
     },
   });
+
+  const isEmailChanged =
+    Boolean(user?.email) &&
+    profileForm.values.email.trim().toLowerCase() !== user.email.trim().toLowerCase();
 
   const passwordForm = useForm({
     initialValues: {
@@ -98,13 +112,16 @@ const ProfilePage = () => {
             first_name: fresh.first_name || '',
             last_name: fresh.last_name || '',
             email: fresh.email || '',
+            current_password: '',
             phone: fresh.profile?.phone || '',
             job_title: fresh.profile?.job_title || '',
             department: fresh.profile?.department || '',
             bio: fresh.profile?.bio || '',
           };
-          profileForm.setValues(hydratedValues);
-          profileForm.resetDirty(hydratedValues);
+          if (!profileForm.isDirty()) {
+            profileForm.setValues(hydratedValues);
+            profileForm.resetDirty(hydratedValues);
+          }
         }
       } catch (err) {
         if (active) setProfileError(extractApiError(err, 'Failed to load profile'));
@@ -114,13 +131,16 @@ const ProfilePage = () => {
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [user?.id]);
 
   const handleSaveProfile = async (values) => {
+    if (!canUpdateProfile) return;
     setProfileError(null);
     setSavingProfile(true);
+    const emailChanged =
+      Boolean(user?.email) && values.email.trim().toLowerCase() !== user.email.trim().toLowerCase();
     try {
-      const updated = await profileService.updateProfile({
+      const payload = {
         first_name: values.first_name.trim(),
         last_name: values.last_name.trim(),
         email: values.email.trim(),
@@ -130,8 +150,37 @@ const ProfilePage = () => {
           department: values.department.trim() || null,
           bio: values.bio.trim() || null,
         },
-      });
+      };
+      if (emailChanged) {
+        payload.current_password = values.current_password;
+      }
+      const updated = await profileService.updateProfile(payload);
+      if (emailChanged) {
+        const requiresVerification = updated?.status === 'pending_verification';
+        notifications.show({
+          title: 'Email updated',
+          message: requiresVerification
+            ? 'Your email was changed and all sessions were revoked. Verify your new email address before signing in again.'
+            : 'Your email was changed and all sessions were revoked. Please sign in again.',
+          color: 'green',
+        });
+        endSession();
+        navigate('/login', { replace: true, state: null });
+        return;
+      }
+      const savedValues = {
+        first_name: updated.first_name || '',
+        last_name: updated.last_name || '',
+        email: updated.email || '',
+        current_password: '',
+        phone: updated.profile?.phone || '',
+        job_title: updated.profile?.job_title || '',
+        department: updated.profile?.department || '',
+        bio: updated.profile?.bio || '',
+      };
       updateUser(updated);
+      profileForm.setValues(savedValues);
+      profileForm.resetDirty(savedValues);
       notifications.show({
         title: 'Profile updated',
         message: 'Your account details were saved.',
@@ -147,20 +196,44 @@ const ProfilePage = () => {
   const handleChangePassword = async (values) => {
     setPasswordError(null);
     setSavingPassword(true);
+    let passwordChanged = false;
     try {
       await profileService.changePassword(values);
+      passwordChanged = true;
       notifications.show({
         title: 'Password updated',
         message: 'For your security, please sign in again with your new password.',
         color: 'green',
       });
       passwordForm.reset();
-      await logout();
-      navigate('/login', { replace: true, state: null });
     } catch (err) {
       setPasswordError(extractApiError(err, 'Failed to change password'));
     } finally {
       setSavingPassword(false);
+    }
+
+    if (passwordChanged) {
+      // Backend already revoked all refresh tokens, bumped token_version, and cleared cookies.
+      endSession();
+      navigate('/login', { replace: true, state: null });
+    }
+  };
+
+  const handleLogoutAll = async () => {
+    if (revokingSessions) return;
+    setRevokingSessions(true);
+    try {
+      await logoutAll();
+      notifications.show({
+        title: 'Sessions revoked',
+        message: 'You have been signed out from all active devices.',
+        color: 'green',
+      });
+      navigate('/login', { replace: true, state: null });
+    } catch (err) {
+      setProfileError(extractApiError(err, 'Failed to sign out all devices'));
+    } finally {
+      setRevokingSessions(false);
     }
   };
 
@@ -237,6 +310,15 @@ const ProfilePage = () => {
                 readOnly={!canUpdateProfile}
                 {...profileForm.getInputProps('email')}
               />
+              {canUpdateProfile && isEmailChanged && (
+                <PasswordInput
+                  label="Current password (required to change email)"
+                  placeholder="Enter your current password"
+                  autoComplete="current-password"
+                  required
+                  {...profileForm.getInputProps('current_password')}
+                />
+              )}
               <Group grow>
                 <TextInput
                   label="Job title"
@@ -350,6 +432,26 @@ const ProfilePage = () => {
               </Stack>
             </Card>
           </PermissionGuard>
+
+          <Card withBorder radius="md" p="lg">
+            <Stack gap="sm">
+              <Title order={4}>Active Sessions</Title>
+              <Text size="sm" c="dimmed">
+                Revoke all active access and refresh tokens across every browser and device.
+              </Text>
+              <Group justify="flex-end">
+                <Button
+                  variant="light"
+                  color="orange"
+                  leftSection={<IconLogout size={16} />}
+                  loading={revokingSessions}
+                  onClick={handleLogoutAll}
+                >
+                  Sign out all devices
+                </Button>
+              </Group>
+            </Stack>
+          </Card>
 
           <PermissionGuard permission="profile.delete">
             <Card

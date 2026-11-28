@@ -135,3 +135,145 @@ async fn permission_crud_and_system_permission_protection() {
     .await;
     assert_eq!(delete_custom.status(), StatusCode::NO_CONTENT);
 }
+
+#[actix_web::test]
+async fn non_super_admin_cannot_rename_custom_permission_resource_or_action() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let sa_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let sa_token = test::read_body_json::<Value, _>(sa_login).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Super Admin creates custom permission widgets.read
+    let create_perm = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/permissions")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "resource": "widgets",
+                "action": "read",
+                "description": "Read widgets"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_perm.status(), StatusCode::CREATED);
+    let perm_id = test::read_body_json::<Value, _>(create_perm).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let perms_read_id = state
+        .permission_repo
+        .find_by_name("permissions.read")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_hex();
+    let perms_update_id = state
+        .permission_repo
+        .find_by_name("permissions.update")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_hex();
+
+    // Create a custom role holding permissions.read, permissions.update, and widgets.read
+    let create_role = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "Widget Perm Editor",
+                "description": "Can edit custom widget permission",
+                "permission_ids": [perms_read_id, perms_update_id, perm_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_role.status(), StatusCode::CREATED);
+    let role_id = test::read_body_json::<Value, _>(create_role).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create delegated admin user with that custom role
+    let create_user = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "first_name": "Widget",
+                "last_name": "Editor",
+                "email": "widget-editor@test.local",
+                "password": "StrongPassword123!",
+                "role_ids": [role_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_user.status(), StatusCode::CREATED);
+
+    let editor_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "widget-editor@test.local",
+                "password": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let editor_token = test::read_body_json::<Value, _>(editor_login).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Updating description is allowed
+    let desc_update = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/permissions/{perm_id}"))
+            .insert_header(("Authorization", format!("Bearer {editor_token}")))
+            .set_json(json!({ "description": "Read widget inventory" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(desc_update.status(), StatusCode::OK);
+
+    // Renaming resource/action by non-Super-Admin must be forbidden
+    let rename_attempt = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/permissions/{perm_id}"))
+            .insert_header(("Authorization", format!("Bearer {editor_token}")))
+            .set_json(json!({ "resource": "billing", "action": "admin" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rename_attempt.status(), StatusCode::FORBIDDEN);
+    let err_body: Value = test::read_body_json(rename_attempt).await;
+    assert_eq!(err_body["error"]["code"], "PRIVILEGE_ESCALATION_DENIED");
+}

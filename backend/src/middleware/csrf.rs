@@ -20,16 +20,25 @@ pub fn validate_csrf_double_submit(
             )
         })?;
 
-    let header_val = req
-        .headers()
-        .get(CSRF_HEADER_NAME)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            AppError::forbidden(
-                "CSRF_HEADER_MISSING",
-                "Missing X-CSRF-Token header for cookie-authenticated request",
-            )
-        })?;
+    let mut header_values = req.headers().get_all(CSRF_HEADER_NAME);
+    let first_header = header_values.next().ok_or_else(|| {
+        AppError::forbidden(
+            "CSRF_HEADER_MISSING",
+            "Missing X-CSRF-Token header for cookie-authenticated request",
+        )
+    })?;
+    if header_values.next().is_some() {
+        return Err(AppError::forbidden(
+            "CSRF_TOKEN_MISMATCH",
+            "Duplicate X-CSRF-Token headers are not allowed",
+        ));
+    }
+    let header_val = first_header.to_str().map_err(|_| {
+        AppError::forbidden(
+            "CSRF_HEADER_MISSING",
+            "Invalid X-CSRF-Token header for cookie-authenticated request",
+        )
+    })?;
 
     if cookie_val.is_empty() || !constant_time_eq(&cookie_val, header_val) {
         return Err(AppError::forbidden(

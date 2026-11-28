@@ -2,8 +2,20 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AppRoutes from '../routes/AppRoutes';
+import { authService } from '../services/authService';
 import { profileService } from '../services/profileService';
 import { renderWithProviders } from './testUtils';
+
+vi.mock('../services/authService', () => ({
+  authService: {
+    login: vi.fn(),
+    register: vi.fn(),
+    logout: vi.fn(),
+    logoutAll: vi.fn(),
+    refresh: vi.fn(),
+    me: vi.fn(),
+  },
+}));
 
 vi.mock('../services/profileService', () => ({
   profileService: {
@@ -133,5 +145,129 @@ describe('ProfilePage account deletion', () => {
 
     expect(await screen.findByText(/personal information/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /delete my account/i })).not.toBeInTheDocument();
+  });
+
+  it('requires current password when changing email and revokes local session afterward', async () => {
+    const user = userEvent.setup();
+    profileService.updateProfile.mockResolvedValue({
+      ...regularUser,
+      email: 'jane.new@example.com',
+      email_verified: false,
+    });
+
+    renderWithProviders(<AppRoutes />, {
+      initialEntries: ['/profile'],
+      initialSession: {
+        user: regularUser,
+        permissions: ['profile.read', 'profile.update'],
+      },
+    });
+
+    const emailInput = await screen.findByLabelText(/email address/i);
+    await user.clear(emailInput);
+    await user.type(emailInput, 'jane.new@example.com');
+
+    const pwConfirm = await screen.findByLabelText(
+      /current password \(required to change email\)/i
+    );
+    await user.type(pwConfirm, 'StrongPass123!');
+    await user.click(screen.getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(profileService.updateProfile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          email: 'jane.new@example.com',
+          current_password: 'StrongPass123!',
+        })
+      );
+    });
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+  });
+
+  it('informs the user when email change transitions account to pending_verification', async () => {
+    const user = userEvent.setup();
+    profileService.updateProfile.mockResolvedValue({
+      ...regularUser,
+      email: 'jane.verify@example.com',
+      email_verified: false,
+      status: 'pending_verification',
+    });
+
+    renderWithProviders(<AppRoutes />, {
+      initialEntries: ['/profile'],
+      initialSession: {
+        user: regularUser,
+        permissions: ['profile.read', 'profile.update'],
+      },
+    });
+
+    const emailInput = await screen.findByLabelText(/email address/i);
+    await user.clear(emailInput);
+    await user.type(emailInput, 'jane.verify@example.com');
+
+    const pwConfirm = await screen.findByLabelText(
+      /current password \(required to change email\)/i
+    );
+    await user.type(pwConfirm, 'StrongPass123!');
+    await user.click(screen.getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(profileService.updateProfile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          email: 'jane.verify@example.com',
+          current_password: 'StrongPass123!',
+        })
+      );
+    });
+    expect(
+      await screen.findByText(/verify your new email address before signing in again/i)
+    ).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+  });
+
+  it('allows signing out all devices via logoutAll', async () => {
+    const user = userEvent.setup();
+    authService.logoutAll.mockResolvedValue();
+
+    renderWithProviders(<AppRoutes />, {
+      initialEntries: ['/profile'],
+      initialSession: {
+        user: regularUser,
+        permissions: ['profile.read', 'profile.update'],
+      },
+    });
+
+    await user.click(await screen.findByRole('button', { name: /sign out all devices/i }));
+
+    await waitFor(() => {
+      expect(authService.logoutAll).toHaveBeenCalled();
+    });
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+  });
+
+  it('keeps user on ProfilePage and shows an error when logoutAll fails', async () => {
+    const user = userEvent.setup();
+    authService.logoutAll.mockRejectedValue({
+      response: {
+        status: 503,
+        data: {
+          success: false,
+          error: { code: 'SERVICE_UNAVAILABLE', message: 'Backend temporarily unavailable' },
+        },
+      },
+    });
+
+    renderWithProviders(<AppRoutes />, {
+      initialEntries: ['/profile'],
+      initialSession: {
+        user: regularUser,
+        permissions: ['profile.read', 'profile.update'],
+      },
+    });
+
+    await user.click(await screen.findByRole('button', { name: /sign out all devices/i }));
+
+    expect(await screen.findByText(/backend temporarily unavailable/i)).toBeInTheDocument();
+    expect(screen.getByText(/personal information/i)).toBeInTheDocument();
   });
 });

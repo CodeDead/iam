@@ -5,34 +5,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import ErrorAlert from '../../components/common/ErrorAlert';
 import { useAuth } from '../../hooks/useAuth';
 import { extractApiError } from '../../utils/errors';
-
-const ROUTE_PERMISSIONS = {
-  '/users': 'users.read',
-  '/roles': 'roles.read',
-  '/permissions': 'permissions.read',
-  '/audit-logs': 'audit_logs.read',
-  '/profile': 'profile.read',
-};
-
-function resolvePostLoginRedirect(fromPath, permissions = []) {
-  if (
-    !fromPath ||
-    !fromPath.startsWith('/') ||
-    fromPath.startsWith('//') ||
-    fromPath === '/login' ||
-    fromPath === '/register' ||
-    fromPath === '/forbidden'
-  ) {
-    return '/';
-  }
-  const required = Object.entries(ROUTE_PERMISSIONS).find(([prefix]) =>
-    fromPath.startsWith(prefix)
-  )?.[1];
-  if (required && !permissions.includes(required)) {
-    return '/';
-  }
-  return fromPath;
-}
+import { resolvePostLoginRedirect } from '../../utils/redirects';
 
 const LoginPage = () => {
   const { login } = useAuth();
@@ -60,10 +33,7 @@ const LoginPage = () => {
         email: values.email.trim(),
         password: values.password,
       });
-      const redirectTo = resolvePostLoginRedirect(
-        location.state?.from?.pathname,
-        session?.permissions || []
-      );
+      const redirectTo = resolvePostLoginRedirect(location.state?.from, session?.permissions || []);
       navigate(redirectTo, { replace: true });
     } catch (err) {
       setError(extractApiError(err, 'Unable to sign in'));

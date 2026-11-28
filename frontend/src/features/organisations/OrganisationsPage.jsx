@@ -54,9 +54,25 @@ const OrganisationsPage = () => {
   const [loadingMine, setLoadingMine] = useState(true);
   const [loadingAll, setLoadingAll] = useState(canReadAllOrgs);
   const [error, setError] = useState(null);
-  const [search, setSearch] = useState(() => searchParams.get('search') || '');
+  const [myOrgsError, setMyOrgsError] = useState(null);
+  const [allOrgsError, setAllOrgsError] = useState(null);
+  const querySearch = searchParams.get('search') || '';
+  const [prevQuerySearch, setPrevQuerySearch] = useState(querySearch);
+  const [search, setSearch] = useState(querySearch);
   const [debouncedSearch] = useDebouncedValue(search, 300);
+  const [prevDebouncedSearch, setPrevDebouncedSearch] = useState(debouncedSearch);
   const [page, setPage] = useState(1);
+
+  if (prevQuerySearch !== querySearch) {
+    setPrevQuerySearch(querySearch);
+    setSearch(querySearch);
+  }
+  if (prevDebouncedSearch !== debouncedSearch) {
+    setPrevDebouncedSearch(debouncedSearch);
+    if (page !== 1) {
+      setPage(1);
+    }
+  }
   const [reloadTick, setReloadTick] = useState(0);
   const [busyActions, setBusyActions] = useState({});
   const openMembersSeqRef = useRef(0);
@@ -93,9 +109,10 @@ const OrganisationsPage = () => {
         const mine = await organisationService.listMine();
         if (active) {
           setMyOrgs(mine || []);
+          setMyOrgsError(null);
         }
       } catch (err) {
-        if (active) setError(extractApiError(err, 'Failed to load your organisations'));
+        if (active) setMyOrgsError(extractApiError(err, 'Failed to load your organisations'));
       } finally {
         if (active) setLoadingMine(false);
       }
@@ -123,10 +140,10 @@ const OrganisationsPage = () => {
             return;
           }
           setData(globalList);
-          setError(null);
+          setAllOrgsError(null);
         }
       } catch (err) {
-        if (active) setError(extractApiError(err, 'Failed to load organisations'));
+        if (active) setAllOrgsError(extractApiError(err, 'Failed to load organisations'));
       } finally {
         if (active) setLoadingAll(false);
       }
@@ -282,6 +299,8 @@ const OrganisationsPage = () => {
       />
 
       <ErrorAlert error={error} onClose={() => setError(null)} />
+      <ErrorAlert error={myOrgsError} onClose={() => setMyOrgsError(null)} />
+      <ErrorAlert error={allOrgsError} onClose={() => setAllOrgsError(null)} />
 
       {pendingInvitations.length > 0 && (
         <Alert
@@ -494,7 +513,6 @@ const OrganisationsPage = () => {
                 value={search}
                 onChange={(e) => {
                   setSearch(e.currentTarget.value);
-                  setPage(1);
                 }}
                 style={{ flex: 1, maxWidth: 320 }}
               />

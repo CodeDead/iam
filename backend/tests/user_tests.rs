@@ -194,7 +194,7 @@ async fn user_crud_authorization_disabled_account_and_privilege_escalation_rules
     .await;
     assert_eq!(disable_resp.status(), StatusCode::OK);
 
-    // Existing token fails immediately
+    // Existing token fails immediately with 401 SESSION_REVOKED (revocation checked before status)
     let me_disabled = test::call_service(
         &app,
         test::TestRequest::get()
@@ -203,7 +203,9 @@ async fn user_crud_authorization_disabled_account_and_privilege_escalation_rules
             .to_request(),
     )
     .await;
-    assert_eq!(me_disabled.status(), StatusCode::FORBIDDEN);
+    assert_eq!(me_disabled.status(), StatusCode::UNAUTHORIZED);
+    let me_disabled_body: Value = test::read_body_json(me_disabled).await;
+    assert_eq!(me_disabled_body["error"]["code"], "SESSION_REVOKED");
 
     // Fresh login fails with 403 ACCOUNT_DISABLED
     let login_disabled = test::call_service(
@@ -379,4 +381,137 @@ async fn user_crud_authorization_disabled_account_and_privilege_escalation_rules
     )
     .await;
     assert_eq!(mod_edit_admin.status(), StatusCode::FORBIDDEN);
+
+    // Moderator CANNOT self-set email_verified=true on their own account
+    let mod_user_id = state
+        .user_repo
+        .find_by_email("mod1@test.local")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_hex();
+    let mod_self_verify = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/users/{mod_user_id}"))
+            .insert_header(("Authorization", format!("Bearer {mod_token}")))
+            .set_json(json!({ "email_verified": true }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(mod_self_verify.status(), StatusCode::FORBIDDEN);
+
+    // Even when already verified, Moderator CANNOT change their own email via /users/{id}
+    // to bypass current_password confirmation or SELF_EMAIL_VERIFICATION_FORBIDDEN
+    let mod_self_email_bypass = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/users/{mod_user_id}"))
+            .insert_header(("Authorization", format!("Bearer {mod_token}")))
+            .set_json(json!({ "email": "mod1-bypass@test.local", "email_verified": true }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(mod_self_email_bypass.status(), StatusCode::FORBIDDEN);
+
+    // Admin changing another user's email resets email_verified and revokes their active access token
+    let sa_change_mod_email = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/users/{mod_user_id}"))
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({ "email": "mod1-renamed@test.local" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(sa_change_mod_email.status(), StatusCode::OK);
+    let renamed_body: Value = test::read_body_json(sa_change_mod_email).await;
+    assert_eq!(renamed_body["data"]["email_verified"], false);
+
+    let mod_me_after = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header(("Authorization", format!("Bearer {mod_token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(mod_me_after.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[actix_web::test]
+async fn user_create_checks_default_user_role_permissions_against_actor() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let (sa_token, _) = login_as!(app, "superadmin@test.local", "SuperAdmin123!");
+
+    // Create a custom role with ONLY `users.create` (lacking `profile.*` permissions held by default `User` role)
+    let users_create_perm = state
+        .permission_repo
+        .find_by_name("users.create")
+        .await
+        .unwrap()
+        .unwrap();
+    let create_role_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "LimitedCreator",
+                "description": "Can only create users",
+                "permission_ids": [users_create_perm.id.to_hex()]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_role_resp.status(), StatusCode::CREATED);
+    let creator_role_id = test::read_body_json::<Value, _>(create_role_resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_actor = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "first_name": "Limited",
+                "last_name": "Creator",
+                "email": "limited-creator@test.local",
+                "password": "StrongPassword123!",
+                "role_ids": [creator_role_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_actor.status(), StatusCode::CREATED);
+
+    let (creator_token, _) = login_as!(app, "limited-creator@test.local", "StrongPassword123!");
+
+    // Attempting to create a user with omitted role_ids (which assigns ROLE_USER containing
+    // permissions the actor does not hold) must be blocked with 403 PRIVILEGE_ESCALATION_DENIED.
+    let escalate_default = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {creator_token}")))
+            .set_json(json!({
+                "first_name": "New",
+                "last_name": "Target",
+                "email": "new-target@test.local",
+                "password": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(escalate_default.status(), StatusCode::FORBIDDEN);
+    let err_body: Value = test::read_body_json(escalate_default).await;
+    assert_eq!(err_body["error"]["code"], "PRIVILEGE_ESCALATION_DENIED");
 }

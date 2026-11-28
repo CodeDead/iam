@@ -30,16 +30,33 @@ const RoleFormModal = ({ opened, onClose, role, allPermissions = [], onSaved, on
     let updatedRoleDetails = false;
     try {
       if (isEditing) {
-        const updatePayload = { description: values.description.trim() };
-        if (!role.is_system) {
-          updatePayload.name = values.name.trim();
+        const trimmedName = values.name.trim();
+        const trimmedDesc = values.description.trim();
+        const detailsChanged =
+          trimmedDesc !== (role.description || '') ||
+          (!role.is_system && trimmedName !== (role.name || ''));
+        const initialPermSet = new Set(role.permission_ids || []);
+        const permissionsChanged =
+          allPermissions.length > 0 &&
+          (selectedPermissionIds.length !== initialPermSet.size ||
+            selectedPermissionIds.some((id) => !initialPermSet.has(id)));
+        if (detailsChanged || !permissionsChanged) {
+          const updatePayload = { description: trimmedDesc };
+          if (!role.is_system) {
+            updatePayload.name = trimmedName;
+          }
+          await roleService.update(role.id, updatePayload);
+          updatedRoleDetails = true;
         }
-        await roleService.update(role.id, updatePayload);
-        updatedRoleDetails = true;
-        await roleService.updatePermissions(role.id, selectedPermissionIds);
+        if (permissionsChanged) {
+          await roleService.updatePermissions(role.id, selectedPermissionIds);
+        }
+        const savedName = role.is_system ? role.name : trimmedName;
         notifications.show({
           title: 'Role updated',
-          message: `Role "${role.name}" and its permissions were saved.`,
+          message: permissionsChanged
+            ? `Role "${savedName}" and its permissions were saved.`
+            : `Role "${savedName}" was saved.`,
           color: 'green',
         });
       } else {
@@ -90,17 +107,21 @@ const RoleFormModal = ({ opened, onClose, role, allPermissions = [], onSaved, on
             {...form.getInputProps('description')}
           />
 
-          <Divider label="Assigned Permissions" labelPosition="left" />
+          {allPermissions.length > 0 && (
+            <>
+              <Divider label="Assigned Permissions" labelPosition="left" />
 
-          <Text size="xs" c="dimmed">
-            Selected: {selectedPermissionIds.length} permission(s)
-          </Text>
+              <Text size="xs" c="dimmed">
+                Selected: {selectedPermissionIds.length} permission(s)
+              </Text>
 
-          <PermissionMatrix
-            allPermissions={allPermissions}
-            selectedIds={selectedPermissionIds}
-            onChange={setSelectedPermissionIds}
-          />
+              <PermissionMatrix
+                allPermissions={allPermissions}
+                selectedIds={selectedPermissionIds}
+                onChange={setSelectedPermissionIds}
+              />
+            </>
+          )}
 
           <Group justify="flex-end" mt="md">
             <Button variant="default" onClick={onClose}>

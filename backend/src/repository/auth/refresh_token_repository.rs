@@ -2,15 +2,16 @@ use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use mongodb::{
     Client, Collection, Database,
-    bson::{DateTime as BsonDateTime, doc, oid::ObjectId},
-    error::{ErrorKind, TRANSIENT_TRANSACTION_ERROR},
-    options::FindOptions,
+    bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
+    error::ErrorKind,
+    options::{FindOptions, UpdateOptions},
 };
 use tracing::warn;
 
 use crate::{common::errors::AppError, repository::auth::dao::refresh_token::RefreshToken};
 
 pub const REFRESH_TOKENS_COLLECTION: &str = "refresh_tokens";
+pub const REVOKED_ACCESS_TOKENS_COLLECTION: &str = "revoked_access_tokens";
 
 #[async_trait]
 pub trait RefreshTokenRepository: Send + Sync {
@@ -34,11 +35,23 @@ pub trait RefreshTokenRepository: Send + Sync {
     async fn count_for_family(&self, family_id: &str) -> Result<u64, AppError>;
     async fn count_active_all(&self) -> Result<u64, AppError>;
     async fn count_active_for_user(&self, user_id: ObjectId) -> Result<u64, AppError>;
+    async fn revoke_access_token_jti(
+        &self,
+        jti: &str,
+        expires_at: BsonDateTime,
+    ) -> Result<(), AppError>;
+    async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, AppError>;
+    async fn is_access_token_or_session_revoked(
+        &self,
+        jti: &str,
+        session_family_id: Option<&str>,
+    ) -> Result<bool, AppError>;
 }
 
 pub struct MongoRefreshTokenRepository {
     client: Client,
     collection: Collection<RefreshToken>,
+    revoked_jti_collection: Collection<Document>,
     supports_transactions: bool,
 }
 
@@ -47,6 +60,7 @@ impl MongoRefreshTokenRepository {
         Self {
             client,
             collection: db.collection(REFRESH_TOKENS_COLLECTION),
+            revoked_jti_collection: db.collection(REVOKED_ACCESS_TOKENS_COLLECTION),
             supports_transactions,
         }
     }
@@ -264,11 +278,51 @@ impl RefreshTokenRepository for MongoRefreshTokenRepository {
             })
             .await?)
     }
+
+    async fn revoke_access_token_jti(
+        &self,
+        jti: &str,
+        expires_at: BsonDateTime,
+    ) -> Result<(), AppError> {
+        let options = UpdateOptions::builder().upsert(true).build();
+        self.revoked_jti_collection
+            .update_one(
+                doc! { "jti": jti },
+                doc! {
+                    "$setOnInsert": {
+                        "jti": jti,
+                        "expires_at": expires_at,
+                        "revoked_at": BsonDateTime::now(),
+                    }
+                },
+            )
+            .with_options(options)
+            .await?;
+        Ok(())
+    }
+
+    async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, AppError> {
+        self.is_access_token_or_session_revoked(jti, None).await
+    }
+
+    async fn is_access_token_or_session_revoked(
+        &self,
+        jti: &str,
+        session_family_id: Option<&str>,
+    ) -> Result<bool, AppError> {
+        // Query strictly by `jti` / `sid:{family_id}` (without `expires_at > now`) so revoked
+        // tokens remain blocked throughout JWT validation leeway until MongoDB's TTL index removes them.
+        let filter = if let Some(sid) = session_family_id {
+            let sid_key = format!("sid:{sid}");
+            doc! { "jti": { "$in": [jti, sid_key] } }
+        } else {
+            doc! { "jti": jti }
+        };
+        let found = self.revoked_jti_collection.find_one(filter).await?;
+        Ok(found.is_some())
+    }
 }
 
 fn is_write_conflict(err: &mongodb::error::Error) -> bool {
-    if err.contains_label(TRANSIENT_TRANSACTION_ERROR) {
-        return true;
-    }
     matches!(*err.kind, ErrorKind::Command(ref cmd) if cmd.code == 112)
 }

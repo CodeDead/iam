@@ -1,9 +1,9 @@
 import {
   apiClient,
   broadcastAuthRefreshed,
-  clearAuthTokens,
+  coordinateLogout,
+  establishAuthSession,
   performTokenRefresh,
-  setAuthTokens,
 } from './api';
 
 export const authService = {
@@ -11,7 +11,7 @@ export const authService = {
     const response = await apiClient.post('/auth/register', payload);
     const data = response.data.data;
     if (data?.access_token) {
-      setAuthTokens({ accessToken: data.access_token, csrfToken: data.csrf_token });
+      establishAuthSession({ accessToken: data.access_token, csrfToken: data.csrf_token });
       broadcastAuthRefreshed(data);
     }
     return data;
@@ -21,7 +21,7 @@ export const authService = {
     const response = await apiClient.post('/auth/login', payload);
     const data = response.data.data;
     if (data?.access_token) {
-      setAuthTokens({ accessToken: data.access_token, csrfToken: data.csrf_token });
+      establishAuthSession({ accessToken: data.access_token, csrfToken: data.csrf_token });
       broadcastAuthRefreshed(data);
     }
     return data;
@@ -32,11 +32,13 @@ export const authService = {
   },
 
   async logout() {
-    try {
-      await apiClient.post('/auth/logout');
-    } finally {
-      clearAuthTokens();
-    }
+    return coordinateLogout(() => apiClient.post('/auth/logout'));
+  },
+
+  async logoutAll() {
+    // Allow apiClient's 401 interceptor to refresh an expired access token before revoking
+    // all server-side sessions so remote devices are reliably signed out.
+    await apiClient.post('/auth/logout-all');
   },
 
   async me() {

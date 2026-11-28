@@ -75,29 +75,35 @@ FRONTEND_URL=https://admin.example.com
 ALLOWED_ORIGINS=https://admin.example.com
 # Optional: allowlist specific WebView / desktop origins for JSON-body refresh tokens
 ALLOWED_BODY_TOKEN_ORIGINS=
-ALLOW_BODY_REFRESH_TOKENS=true
+# Disabled by default in production; set to true only if non-browser/desktop/WebView clients are used
+ALLOW_BODY_REFRESH_TOKENS=false
 REJECT_BROWSER_ORIGIN_FOR_BODY_TOKENS=true
+ARGON2_MAX_CONCURRENCY=4
+AUTH_MAX_FAILED_LOGIN_ATTEMPTS=5
+AUTH_ACCOUNT_LOCKOUT_SECONDS=900
 COOKIE_SECURE=true
 COOKIE_SAME_SITE=Lax
 COOKIE_DOMAIN=.example.com
 ```
 
 Notes:
-- Wildcard (`*`) and `null` CORS origins are forbidden by startup validation when credentials are enabled. Setting `FRONTEND_URL` automatically replaces the dev `http://localhost:5173` default origin unless `ALLOWED_ORIGINS` overrides it.
-- `COOKIE_SAME_SITE` is validated at startup (`Lax`, `Strict`, or `None`); if frontend and API live on different top-level domains, set `COOKIE_SAME_SITE=None` with `COOKIE_SECURE=true` (`SameSite=None` with `COOKIE_SECURE=false` is rejected).
-- Web refresh tokens are stored in `HttpOnly; Secure` cookies scoped to `/api/v1/auth` and protected against CSRF via double-submit (`csrf_token` cookie + `X-CSRF-Token` header). Non-browser/desktop clients can opt into JSON-body refresh tokens via `X-Auth-Transport: body` (when `ALLOW_BODY_REFRESH_TOKENS=true`), while WebView JS clients must list their explicit origin(s) in `ALLOWED_BODY_TOKEN_ORIGINS` (e.g., `tauri://localhost,http://tauri.localhost`). Set `ALLOW_BODY_REFRESH_TOKENS=false` if your deployment serves only the browser UI.
+- Wildcard (`*`) and `null` CORS origins are forbidden by startup validation, and production requires `https://` origins in `FRONTEND_URL` and `ALLOWED_ORIGINS` (while permitting `https://`, custom WebView schemes such as `tauri://` / `capacitor://`, or local loopback WebView hosts like `http://tauri.localhost` / `http://127.0.0.1` / `http://[::1]` in `ALLOWED_BODY_TOKEN_ORIGINS`). Setting `FRONTEND_URL` automatically replaces the dev `http://localhost:5173` default origin unless `ALLOWED_ORIGINS` overrides it.
+- `COOKIE_SAME_SITE` is validated at startup (`Lax`, `Strict`, or `None`); if frontend and API live on different top-level domains, set `COOKIE_SAME_SITE=None` with `COOKIE_SECURE=true` (`SameSite=None` with `COOKIE_SECURE=false` is rejected). Note that browser cookie-mode session persistence across full page reloads relies on `document.cookie` reading `csrf_token`, which requires either same-origin `/api` reverse-proxy routing (recommended, as in `deploy/swarm-stack.yml`) or a shared parent domain configured via `COOKIE_DOMAIN=.example.com`.
+- Web refresh tokens are stored in `HttpOnly; Secure` cookies scoped to `/api/v1/auth` and protected against CSRF via **session-bound** double-submit validation (`csrf_token` cookie + `X-CSRF-Token` header verified against the token's server-stored `csrf_token_hash`). Non-browser/desktop clients can opt into JSON-body refresh tokens via `X-Auth-Transport: body` (when `ALLOW_BODY_REFRESH_TOKENS=true`), while WebView JS clients must list their explicit origin(s) in `ALLOWED_BODY_TOKEN_ORIGINS` (e.g., `tauri://localhost,http://tauri.localhost`). Keep `ALLOW_BODY_REFRESH_TOKENS=false` if your deployment serves only the browser UI.
 
 ---
 
 ## 5. Rate Limiting & Reverse Proxy Headers
 
-Configure the reverse proxy to forward `CF-Connecting-IP` (when behind Cloudflare / `cloudflared`) or overwrite `X-Forwarded-For` / `X-Real-IP` safely from trusted proxies only, and tune rate limits (`TRUST_PROXY_HEADERS=true` checks `CF-Connecting-IP` first, then `X-Forwarded-For` / `X-Real-IP`):
+Configure the reverse proxy to append/overwrite `X-Forwarded-For` / `X-Real-IP` safely from trusted proxies only, narrow `TRUSTED_PROXY_CIDRS` to your reverse proxy subnet, and enable `TRUST_CF_CONNECTING_IP=true` **only** when Cloudflare Tunnel or origin firewalling guarantees clients cannot connect directly to your reverse proxy (preventing `CF-Connecting-IP` spoofing):
 
 ```env
 RATE_LIMIT_ENABLED=true
 RATE_LIMIT_AUTH_PER_MINUTE=20
 RATE_LIMIT_API_PER_MINUTE=300
 TRUST_PROXY_HEADERS=true
+TRUST_CF_CONNECTING_IP=false
+TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
 ```
 
 For horizontally scaled multi-replica backend deployments, place an edge/gateway rate limiter (Envoy, Kong, Cloudflare, or Redis-backed rate limiting) in front of the API pods.
@@ -109,11 +115,11 @@ Verify effective security flags in the startup log line `Starting HTTP server`, 
 ## 6. Health Checks & Observability
 
 - **Liveness probe:** `GET /health` (returns HTTP 200 when the HTTP worker loop is responsive).
-- **Readiness probe:** `GET /health/ready` (pings MongoDB and returns HTTP 200 when ready, or HTTP 503 `DATABASE_UNAVAILABLE` if unreachable; keep probes internal to Swarm/orchestrator healthchecks rather than exposed publicly).
-- **Structured & audit logging:** Control verbosity via `RUST_LOG=info,auth_backend=info`. Every response emits an `X-Request-Id` header for end-to-end log correlation. User, organisation, role, permission, profile, and authentication events emit structured `auth_backend::audit` logs to stdout and are persisted in the MongoDB `audit_logs` collection (viewable via `GET /api/v1/audit-logs`, the `/audit-logs` UI, and the permission-gated Dashboard's 7-day activity trends & 24h failed-login / token-reuse alerts with `audit_logs.read`).
+- **Readiness probe:** `GET /health/ready` (pings MongoDB via a 1-second async-mutex-serialized cache to prevent ping stampedes during outages, returning HTTP 200 when ready or HTTP 503 `DATABASE_UNAVAILABLE` if unreachable; keep probes internal to Swarm/orchestrator healthchecks rather than exposed publicly).
+- **Structured & audit logging:** Control verbosity via `RUST_LOG=info,auth_backend=info`. Every response emits an `X-Request-Id` header correlated with `client_request_id` on the root request tracing span. User, organisation, role, permission, profile, and authentication events emit structured `auth_backend::audit` logs to stdout and are persisted in the MongoDB `audit_logs` collection (viewable via `GET /api/v1/audit-logs`, the `/audit-logs` UI, and the permission-gated Dashboard's 7-day activity trends & 24h failed-login / token-reuse alerts with `audit_logs.read`).
 - **OpenAPI / Swagger UI:** Disabled by default when `APP_ENV=production` (set `ENABLE_SWAGGER_UI=true` only if you intentionally expose schema docs behind proxy authentication).
-- **Audit Log Retention:** Configured via `AUDIT_LOG_RETENTION_DAYS` (defaults to `90` days; `0` drops/disables the `audit_created_at_ttl` index).
-- **Refresh Token Cleanup:** Configured via `REVOKED_TOKEN_RETENTION_SECONDS` (defaults to `3600` seconds / 1 hour; `0` drops/disables the `revoked_at_ttl` index). Rotation also prunes each session family to at most 5 recent revoked tokens, while logout and user/account deletion hard-delete refresh tokens immediately.
+- **Audit Log Retention:** Configured via `AUDIT_LOG_RETENTION_DAYS` (defaults to `90` days; max `24855` days; `0` drops/disables the `audit_created_at_ttl` index).
+- **Refresh Token Cleanup:** Configured via `REVOKED_TOKEN_RETENTION_SECONDS` (defaults to `3600` seconds / 1 hour; max `2147483647` seconds; `0` drops/disables the `revoked_at_ttl` index). Rotation also prunes each session family to at most 5 recent revoked tokens, while normal logout and user/account deletion hard-delete refresh tokens immediately.
 
 ---
 
@@ -126,9 +132,9 @@ Set `BOOTSTRAP_SUPER_ADMIN_EMAIL` and a strong `BOOTSTRAP_SUPER_ADMIN_PASSWORD` 
 ## 8. Docker Swarm & Portainer Deployment (with MongoDB Atlas)
 
 Ready-to-use deployment templates are included in `deploy/`:
-- [`deploy/swarm-stack.yml`](../deploy/swarm-stack.yml) — Swarm stack with Ed25519 Docker Secrets (`/run/secrets/jwt_{private,public}.pem` owned by UID `10001`), zero-downtime `start-first` rollouts, `/health/ready` checks, and same-domain Traefik routing (`/api` → backend, `/` → frontend).
+- [`deploy/swarm-stack.yml`](../deploy/swarm-stack.yml) — Swarm stack with `read_only: true`, `cap_drop: [ALL]`, long-form Swarm `tmpfs` mounts, Ed25519 Docker Secrets (`/run/secrets/jwt_{private,public}.pem` owned by UID `10001`), zero-downtime `start-first` rollouts, `/health/ready` checks, and same-domain Traefik routing (`/api` → backend, `/` → frontend) with independent per-service HSTS middlewares (`codedead-api-hsts` and `codedead-ui-hsts`).
 - [`deploy/portainer.env.example`](../deploy/portainer.env.example) — Environment variable template for Portainer's **Load variables from `.env` file** button.
-- [`.github/workflows/docker-publish.yml`](../.github/workflows/docker-publish.yml) — Verifies backend/frontend lint & tests and publishes both container images to `ghcr.io` on pushes to `main`, `v*.*.*` tags, or manual `workflow_dispatch` (defaults `VITE_API_BASE_URL=/api/v1` with `connect-src 'self'` CSP for same-origin routing; if overridden to an explicit cross-origin URL such as `https://api.example.com/api/v1`, the frontend `Dockerfile` automatically appends that origin to Nginx's CSP `connect-src`).
+- [`.github/workflows/docker-publish.yml`](../.github/workflows/docker-publish.yml) — Verifies backend/frontend lint & tests and publishes both container images to `ghcr.io` on pushes to `main`, `v*.*.*` tags, or manual `workflow_dispatch` (defaults `VITE_API_BASE_URL=/api/v1` with `connect-src 'self'` CSP for same-origin routing; if overridden to an explicit cross-origin URL such as `https://api.example.com/api/v1`, the frontend `Dockerfile` validates the URL and appends that origin to Nginx's CSP `connect-src`, while manual dispatches with a custom `vite_api_base_url` publish only to `custom-sha-*` tags so production `sha-*` and `latest` tags are never overwritten).
 
 ### Quick Steps in Portainer
 1. Create two external secrets in **Portainer → Secrets**: `codedead_jwt_private_pem` and `codedead_jwt_public_pem`.

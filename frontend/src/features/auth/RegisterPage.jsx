@@ -67,7 +67,17 @@ const RegisterPage = () => {
       if (accountType === 'organisation') {
         payload.organisation_name = values.organisation_name.trim();
       }
-      await register(payload);
+      const session = await register(payload);
+      if (!session?.access_token || session?.user?.status === 'pending_verification') {
+        notifications.show({
+          title: 'Verification required',
+          message:
+            'Your account has been created and requires verification before you can sign in.',
+          color: 'blue',
+        });
+        navigate('/login', { replace: true });
+        return;
+      }
       notifications.show({
         title: 'Account created',
         message:

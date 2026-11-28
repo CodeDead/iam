@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    options::FindOptions,
+    options::{CountOptions, FindOptions},
 };
 
 use crate::{
@@ -119,7 +121,13 @@ impl AuditLogRepository for MongoAuditLogRepository {
             }
         }
 
-        let total = self.collection.count_documents(query.clone()).await?;
+        let query_timeout = Duration::from_secs(10);
+        let count_opts = CountOptions::builder().max_time(query_timeout).build();
+        let total = self
+            .collection
+            .count_documents(query.clone())
+            .with_options(count_opts)
+            .await?;
         let sort_dir = filter.sort_order.unwrap_or(SortOrder::Desc).as_mongo_dir();
         let limit = i64::try_from(filter.limit).unwrap_or(100);
 
@@ -127,6 +135,7 @@ impl AuditLogRepository for MongoAuditLogRepository {
             .skip(filter.skip)
             .limit(limit)
             .sort(doc! { "created_at": sort_dir, "_id": sort_dir })
+            .max_time(query_timeout)
             .build();
 
         let cursor = self.collection.find(query).with_options(options).await?;
@@ -187,6 +196,7 @@ impl AuditLogRepository for MongoAuditLogRepository {
                                         "$action",
                                         [
                                             "auth.login_failed",
+                                            "auth.account_locked",
                                             "auth.refresh_token_reused",
                                             "auth.refresh_token_transport_mismatch"
                                         ]

@@ -4,7 +4,7 @@ use crate::{
     app::AppState,
     common::{
         errors::AppError,
-        responses::{ApiResponse, EmptyData},
+        responses::{ApiResponse, EmptyData, ErrorResponse},
     },
     middleware::AuthenticatedUser,
     web::{
@@ -40,7 +40,12 @@ pub async fn get_profile(
     security(("bearer_auth" = [])),
     request_body = UpdateProfileRequest,
     responses(
-        (status = 200, description = "Profile updated", body = ApiResponse<UserResponse>)
+        (status = 200, description = "Profile updated", body = ApiResponse<UserResponse>),
+        (status = 400, description = "Current password required or incorrect when changing email", body = ErrorResponse),
+        (status = 403, description = "Account is no longer active or temporarily locked", body = ErrorResponse),
+        (status = 409, description = "Email already in use or last active Super Administrator protected", body = ErrorResponse),
+        (status = 422, description = "Validation error", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn update_profile(
@@ -48,11 +53,24 @@ pub async fn update_profile(
     state: web::Data<AppState>,
     body: web::Json<UpdateProfileRequest>,
 ) -> Result<HttpResponse, AppError> {
-    let updated = state
+    let (updated, email_changed) = state
         .profile_service
         .update_profile(&actor, body.into_inner())
         .await?;
-    Ok(ApiResponse::ok(updated, "Profile updated successfully"))
+
+    let mut response = HttpResponse::Ok();
+    let message = if email_changed {
+        clear_auth_cookies(&mut response, &state.settings.cookie);
+        "Profile updated and email changed; existing sessions have been revoked"
+    } else {
+        "Profile updated successfully"
+    };
+
+    Ok(response.json(ApiResponse {
+        success: true,
+        data: updated,
+        message: message.to_string(),
+    }))
 }
 
 #[utoipa::path(
@@ -62,7 +80,11 @@ pub async fn update_profile(
     security(("bearer_auth" = [])),
     request_body = ChangePasswordRequest,
     responses(
-        (status = 200, description = "Password changed successfully", body = ApiResponse<EmptyData>)
+        (status = 200, description = "Password changed successfully", body = ApiResponse<EmptyData>),
+        (status = 400, description = "Current password incorrect or new password unchanged", body = ErrorResponse),
+        (status = 403, description = "Account is no longer active or temporarily locked", body = ErrorResponse),
+        (status = 422, description = "Validation error", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn change_password(
@@ -74,10 +96,16 @@ pub async fn change_password(
         .profile_service
         .change_password(&actor, body.into_inner())
         .await?;
-    Ok(ApiResponse::ok(
-        EmptyData {},
-        "Password changed successfully; all existing sessions have been revoked",
-    ))
+
+    let mut response = HttpResponse::Ok();
+    clear_auth_cookies(&mut response, &state.settings.cookie);
+
+    Ok(response.json(ApiResponse {
+        success: true,
+        data: EmptyData {},
+        message: "Password changed successfully; all existing sessions have been revoked"
+            .to_string(),
+    }))
 }
 
 #[utoipa::path(
@@ -88,8 +116,10 @@ pub async fn change_password(
     request_body = DeleteAccountRequest,
     responses(
         (status = 200, description = "Account permanently deleted", body = ApiResponse<EmptyData>),
-        (status = 400, description = "Current password is incorrect"),
-        (status = 409, description = "Cannot delete the last active Super Administrator or last active owner of a shared organisation")
+        (status = 400, description = "Current password is incorrect", body = ErrorResponse),
+        (status = 403, description = "Account is no longer active or temporarily locked", body = ErrorResponse),
+        (status = 409, description = "Cannot delete the last active Super Administrator or last active owner of a shared organisation", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn delete_account(

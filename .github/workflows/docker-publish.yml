@@ -15,7 +15,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -28,6 +27,7 @@ jobs:
   verify-backend:
     name: Verify Backend Lint & Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: backend
@@ -55,6 +55,7 @@ jobs:
   verify-frontend:
     name: Verify Frontend Lint, Tests & Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: frontend
@@ -87,6 +88,10 @@ jobs:
     name: Build & Push Backend Image
     needs: [verify-backend]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -118,6 +123,8 @@ jobs:
           context: ./backend
           file: ./backend/Dockerfile
           push: true
+          provenance: mode=max
+          sbom: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=backend
@@ -127,9 +134,40 @@ jobs:
     name: Build & Push Frontend Image
     needs: [verify-frontend]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Validate VITE_API_BASE_URL build arg
+        id: api_url
+        env:
+          INPUT_URL: ${{ inputs.vite_api_base_url }}
+          VAR_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: |
+          raw_input="${INPUT_URL}"
+          raw="${raw_input:-${VAR_URL:-/api/v1}}"
+          raw="$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -z "$raw" ]; then
+            raw="/api/v1"
+          fi
+          if printf '%s' "$raw" | grep -qE $'[\r\n[:cntrl:][:space:]]'; then
+            echo "VITE_API_BASE_URL must not contain whitespace or control characters" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$raw" | grep -qE '^(https?://[^/[:space:]]+(/.*)?|/([^/].*)?)$'; then
+            echo "VITE_API_BASE_URL must be a relative path starting with / (not //) or an http(s):// URL" >&2
+            exit 1
+          fi
+          is_custom="false"
+          if [ -n "$(printf '%s' "$raw_input" | tr -d '[:space:]')" ]; then
+            is_custom="true"
+          fi
+          printf 'value=%s\n' "$raw" >> "$GITHUB_OUTPUT"
+          printf 'is_custom=%s\n' "$is_custom" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -147,10 +185,11 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository }}-frontend
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}},enable=${{ steps.api_url.outputs.is_custom != 'true' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.api_url.outputs.is_custom != 'true' }}
+            type=sha,prefix=sha-,enable=${{ steps.api_url.outputs.is_custom != 'true' }}
+            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.api_url.outputs.is_custom != 'true' }}
+            type=sha,prefix=custom-sha-,enable=${{ steps.api_url.outputs.is_custom == 'true' }}
 
       - name: Build and push frontend image
         uses: docker/build-push-action@v7
@@ -158,8 +197,10 @@ jobs:
           context: ./frontend
           file: ./frontend/Dockerfile
           push: true
+          provenance: mode=max
+          sbom: true
           build-args: |
-            VITE_API_BASE_URL=${{ inputs.vite_api_base_url || vars.VITE_API_BASE_URL || '/api/v1' }}
+            VITE_API_BASE_URL=${{ steps.api_url.outputs.value }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=frontend
