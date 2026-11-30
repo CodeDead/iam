@@ -10,7 +10,7 @@ export const auditService = {
   },
 
   async getById(id) {
-    const response = await apiClient.get(`/audit-logs/${id}`);
+    const response = await apiClient.get(`/audit-logs/${encodeURIComponent(id)}`);
     return response.data.data;
   },
 };

@@ -63,7 +63,7 @@ const ActivityTrendChart = ({ dailyActivity = [] }) => {
         ) : (
           <Box style={{ width: '100%', overflowX: 'auto' }}>
             <svg
-              role="img"
+              role="group"
               aria-label={`7-day audit activity bar chart showing ${totalEvents} total events`}
               viewBox={`0 0 ${svgWidth} ${chartHeight}`}
               width="100%"

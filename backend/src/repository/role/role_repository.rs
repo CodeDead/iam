@@ -10,6 +10,7 @@ use mongodb::{
 
 use crate::{
     common::{errors::AppError, pagination::SortOrder},
+    database::mongodb::case_insensitive_collation,
     repository::{permission::permission_repository::regex_escape, role::dao::role::Role},
 };
 
@@ -36,7 +37,6 @@ pub trait RoleRepository: Send + Sync {
         permission_id: ObjectId,
     ) -> Result<Vec<Role>, AppError>;
     async fn find_all(&self, filter: &RoleFilter) -> Result<(Vec<Role>, u64), AppError>;
-    async fn update(&self, role: &Role) -> Result<Role, AppError>;
     async fn update_metadata(
         &self,
         id: ObjectId,
@@ -98,13 +98,18 @@ impl RoleRepository for MongoRoleRepository {
     }
 
     async fn find_by_name(&self, name: &str) -> Result<Option<Role>, AppError> {
-        Ok(self.collection.find_one(doc! { "name": name }).await?)
+        Ok(self
+            .collection
+            .find_one(doc! { "name": name.trim() })
+            .collation(case_insensitive_collation())
+            .await?)
     }
 
     async fn find_by_permission_id(&self, permission_id: ObjectId) -> Result<Vec<Role>, AppError> {
         let options = FindOptions::builder()
             .sort(doc! { "name": 1 })
             .limit(500)
+            .max_time(Duration::from_secs(10))
             .build();
         let cursor = self
             .collection
@@ -119,9 +124,13 @@ impl RoleRepository for MongoRoleRepository {
         &self,
         permission_id: ObjectId,
     ) -> Result<Vec<Role>, AppError> {
+        let options = FindOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         let cursor = self
             .collection
             .find(doc! { "permissions": permission_id })
+            .with_options(options)
             .await?;
         let roles: Vec<Role> = cursor.try_collect().await?;
         Ok(roles)
@@ -167,17 +176,6 @@ impl RoleRepository for MongoRoleRepository {
         let cursor = self.collection.find(query).with_options(options).await?;
         let items: Vec<Role> = cursor.try_collect().await?;
         Ok((items, total))
-    }
-
-    async fn update(&self, role: &Role) -> Result<Role, AppError> {
-        let res = self
-            .collection
-            .replace_one(doc! { "_id": role.id }, role)
-            .await?;
-        if res.matched_count == 0 {
-            return Err(AppError::not_found("ROLE_NOT_FOUND", "Role not found"));
-        }
-        Ok(role.clone())
     }
 
     async fn update_metadata(
@@ -277,13 +275,24 @@ impl RoleRepository for MongoRoleRepository {
     }
 
     async fn count_all(&self) -> Result<u64, AppError> {
-        Ok(self.collection.count_documents(doc! {}).await?)
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        Ok(self
+            .collection
+            .count_documents(doc! {})
+            .with_options(opts)
+            .await?)
     }
 
     async fn count_by_system(&self, is_system: bool) -> Result<u64, AppError> {
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         Ok(self
             .collection
             .count_documents(doc! { "is_system": is_system })
+            .with_options(opts)
             .await?)
     }
 }

@@ -23,6 +23,7 @@ use crate::{
             dao::organisation::{Organisation, OrganisationMemberStatus},
             organisation_repository::{
                 OrganisationFilter, OrganisationMembershipCounts, OrganisationRepository,
+                OrganisationSizeSummary,
             },
         },
         permission::{
@@ -195,6 +196,7 @@ impl UserRepository for InMemoryUserRepository {
     async fn update_profile_fields(
         &self,
         id: ObjectId,
+        expected_token_version: Option<u64>,
         first_name: Option<String>,
         last_name: Option<String>,
         email: Option<String>,
@@ -215,6 +217,11 @@ impl UserRepository for InMemoryUserRepository {
             return Ok(None);
         };
         if user.status != AccountStatus::Active {
+            return Ok(None);
+        }
+        if let Some(expected_tv) = expected_token_version
+            && (user.token_version != expected_tv || user.is_temporarily_locked(now))
+        {
             return Ok(None);
         }
         if let Some(first_name) = first_name {
@@ -393,12 +400,15 @@ impl UserRepository for InMemoryUserRepository {
     async fn update_password(
         &self,
         id: ObjectId,
+        expected_token_version: u64,
         password_hash: &str,
         now: BsonDateTime,
     ) -> Result<bool, AppError> {
         let mut guard = self.users.write().await;
         if let Some(user) = guard.get_mut(&id)
             && user.status == AccountStatus::Active
+            && user.token_version == expected_token_version
+            && !user.is_temporarily_locked(now)
         {
             user.password_hash = password_hash.to_string();
             user.failed_login_attempts = 0;
@@ -414,12 +424,18 @@ impl UserRepository for InMemoryUserRepository {
         Ok(self.users.write().await.remove(&id).is_some())
     }
 
-    async fn delete_if_active(&self, id: ObjectId) -> Result<bool, AppError> {
+    async fn delete_if_active(
+        &self,
+        id: ObjectId,
+        expected_token_version: u64,
+        now: BsonDateTime,
+    ) -> Result<bool, AppError> {
         let mut guard = self.users.write().await;
-        if guard
-            .get(&id)
-            .is_some_and(|u| u.status == AccountStatus::Active)
-        {
+        if guard.get(&id).is_some_and(|u| {
+            u.status == AccountStatus::Active
+                && u.token_version == expected_token_version
+                && !u.is_temporarily_locked(now)
+        }) {
             guard.remove(&id);
             return Ok(true);
         }
@@ -525,7 +541,10 @@ pub struct InMemoryRoleRepository {
 impl RoleRepository for InMemoryRoleRepository {
     async fn create(&self, role: &Role) -> Result<Role, AppError> {
         let mut guard = self.roles.write().await;
-        if guard.values().any(|r| r.name == role.name) {
+        if guard
+            .values()
+            .any(|r| r.name.eq_ignore_ascii_case(&role.name))
+        {
             return Err(AppError::conflict(
                 "DUPLICATE_RESOURCE",
                 "Role already exists",
@@ -545,12 +564,13 @@ impl RoleRepository for InMemoryRoleRepository {
     }
 
     async fn find_by_name(&self, name: &str) -> Result<Option<Role>, AppError> {
+        let needle = name.trim();
         Ok(self
             .roles
             .read()
             .await
             .values()
-            .find(|r| r.name == name)
+            .find(|r| r.name.eq_ignore_ascii_case(needle))
             .cloned())
     }
 
@@ -627,15 +647,6 @@ impl RoleRepository for InMemoryRoleRepository {
         Ok((page, total))
     }
 
-    async fn update(&self, role: &Role) -> Result<Role, AppError> {
-        let mut guard = self.roles.write().await;
-        if !guard.contains_key(&role.id) {
-            return Err(AppError::not_found("ROLE_NOT_FOUND", "Role not found"));
-        }
-        guard.insert(role.id, role.clone());
-        Ok(role.clone())
-    }
-
     async fn update_metadata(
         &self,
         id: ObjectId,
@@ -645,7 +656,9 @@ impl RoleRepository for InMemoryRoleRepository {
     ) -> Result<Option<Role>, AppError> {
         let mut guard = self.roles.write().await;
         if let Some(ref new_name) = name
-            && guard.values().any(|r| r.id != id && r.name == *new_name)
+            && guard
+                .values()
+                .any(|r| r.id != id && r.name.eq_ignore_ascii_case(new_name))
         {
             return Err(AppError::conflict(
                 "DUPLICATE_RESOURCE",
@@ -830,18 +843,6 @@ impl PermissionRepository for InMemoryPermissionRepository {
         let limit = usize::try_from(filter.limit).unwrap_or(100);
         let page = items.into_iter().skip(start).take(limit).collect();
         Ok((page, total))
-    }
-
-    async fn update(&self, permission: &Permission) -> Result<Permission, AppError> {
-        let mut guard = self.permissions.write().await;
-        if !guard.contains_key(&permission.id) {
-            return Err(AppError::not_found(
-                "PERMISSION_NOT_FOUND",
-                "Permission not found",
-            ));
-        }
-        guard.insert(permission.id, permission.clone());
-        Ok(permission.clone())
     }
 
     async fn update_fields(
@@ -1194,6 +1195,36 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
         Ok((page, total))
     }
 
+    async fn find_recent(&self, limit: u64) -> Result<Vec<AuditLog>, AppError> {
+        let mut items = self.entries.read().await.clone();
+        items.sort_by(|a, b| {
+            b.created_at
+                .timestamp_millis()
+                .cmp(&a.created_at.timestamp_millis())
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        items.truncate(usize::try_from(limit).unwrap_or(20));
+        Ok(items)
+    }
+
+    async fn find_latest_by_action(&self, action: &str) -> Result<Option<AuditLog>, AppError> {
+        let mut items: Vec<AuditLog> = self
+            .entries
+            .read()
+            .await
+            .iter()
+            .filter(|e| e.action == action)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            b.created_at
+                .timestamp_millis()
+                .cmp(&a.created_at.timestamp_millis())
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(items.into_iter().next())
+    }
+
     async fn count_all(&self) -> Result<u64, AppError> {
         Ok(self.entries.read().await.len() as u64)
     }
@@ -1487,9 +1518,21 @@ impl OrganisationRepository for InMemoryOrganisationRepository {
         &self,
         user_id: ObjectId,
     ) -> Result<(), AppError> {
+        self.remove_member_from_organisations_excluding(user_id, &[])
+            .await
+    }
+
+    async fn remove_member_from_organisations_excluding(
+        &self,
+        user_id: ObjectId,
+        excluded_org_ids: &[ObjectId],
+    ) -> Result<(), AppError> {
         let mut guard = self.organisations.write().await;
         let now = BsonDateTime::now();
         for org in guard.values_mut() {
+            if excluded_org_ids.contains(&org.id) {
+                continue;
+            }
             let before = org.members.len();
             org.members.retain(|m| m.user_id != user_id);
             if org.members.len() != before {
@@ -1531,13 +1574,26 @@ impl OrganisationRepository for InMemoryOrganisationRepository {
         Ok(counts)
     }
 
-    async fn find_largest(&self, limit: u64) -> Result<Vec<Organisation>, AppError> {
-        let mut items: Vec<Organisation> =
-            self.organisations.read().await.values().cloned().collect();
+    async fn find_largest(&self, limit: u64) -> Result<Vec<OrganisationSizeSummary>, AppError> {
+        let mut items: Vec<OrganisationSizeSummary> = self
+            .organisations
+            .read()
+            .await
+            .values()
+            .map(|o| OrganisationSizeSummary {
+                id: o.id,
+                name: o.name.clone(),
+                member_count: o.members.len() as u64,
+                active_member_count: o
+                    .members
+                    .iter()
+                    .filter(|m| m.status == OrganisationMemberStatus::Active)
+                    .count() as u64,
+            })
+            .collect();
         items.sort_by(|a, b| {
-            b.members
-                .len()
-                .cmp(&a.members.len())
+            b.member_count
+                .cmp(&a.member_count)
                 .then_with(|| a.name.cmp(&b.name))
         });
         items.truncate(usize::try_from(limit).unwrap_or(8));

@@ -165,7 +165,9 @@ describe('DashboardPage', () => {
     expect(screen.getByText('Compliance Auditor')).toBeInTheDocument();
     expect(screen.getByText('Globex Corp')).toBeInTheDocument();
     expect(
-      screen.getByRole('img', { name: /7-day audit activity bar chart showing 25 total events/i })
+      screen.getByRole('group', {
+        name: /7-day audit activity bar chart showing 25 total events/i,
+      })
     ).toBeInTheDocument();
     expect(screen.getByText(/your access & quick navigation/i)).toBeInTheDocument();
     expect(screen.getByText(/effective permissions \(6\):/i)).toBeInTheDocument();

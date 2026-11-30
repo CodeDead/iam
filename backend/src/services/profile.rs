@@ -3,7 +3,7 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use mongodb::bson::DateTime as BsonDateTime;
 use serde_json::json;
-use tokio::sync::Mutex as AsyncMutex;
+use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -12,7 +12,10 @@ use crate::{
         validation::{normalize_email, validate_dto},
     },
     config::Settings,
-    database::{mongodb::chrono_to_bson_dt, seed::ROLE_SUPER_ADMIN},
+    database::{
+        mongodb::{DistributedMutex, chrono_to_bson_dt},
+        seed::ROLE_SUPER_ADMIN,
+    },
     middleware::{AuthenticatedUser, PermissionCache},
     repository::{
         auth::refresh_token_repository::RefreshTokenRepository,
@@ -46,7 +49,7 @@ pub struct ProfileService {
     organisation_repo: Arc<dyn OrganisationRepository>,
     permission_cache: PermissionCache,
     audit_service: AuditService,
-    super_admin_lock: Arc<AsyncMutex<()>>,
+    super_admin_lock: DistributedMutex,
 }
 
 impl ProfileService {
@@ -70,11 +73,11 @@ impl ProfileService {
             organisation_repo,
             permission_cache,
             audit_service,
-            super_admin_lock: Arc::new(AsyncMutex::new(())),
+            super_admin_lock: DistributedMutex::in_process("super_admin_mutation"),
         }
     }
 
-    pub fn with_super_admin_lock(mut self, lock: Arc<AsyncMutex<()>>) -> Self {
+    pub fn with_super_admin_lock(mut self, lock: DistributedMutex) -> Self {
         self.super_admin_lock = lock;
         self
     }
@@ -154,11 +157,17 @@ impl ProfileService {
         let email_changed = next_email.is_some();
         let next_profile = req.profile.map(|p| p.into_patch());
 
-        // Serialize last-Super-Admin verification-transition checks across concurrent requests.
-        let _sa_guard = if email_changed && self.settings.app.require_email_verification {
-            let guard = self.super_admin_lock.lock().await;
+        // Serialize last-Super-Admin verification-transition checks across concurrent requests
+        // and re-fetch fresh user state inside the lock to defeat pre-Argon2id TOCTOU races.
+        let sa_guard = if email_changed && self.settings.app.require_email_verification {
+            let guard = self.super_admin_lock.acquire().await?;
+            let fresh_user = self
+                .user_repo
+                .find_by_id(actor.user_id)
+                .await?
+                .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User profile not found"))?;
             self.ensure_not_last_active_super_admin(
-                &user,
+                &fresh_user,
                 "Cannot change email for the last active Super Administrator while email verification is required",
             )
             .await?;
@@ -167,13 +176,13 @@ impl ProfileService {
             None
         };
 
-        // Field-scoped atomic $set with status=active guard prevents overwriting concurrent
-        // admin disables, role revocations, or password changes. Changing email also bumps
-        // token_version and (when configured) transitions the account to pending_verification.
-        let updated = self
+        // Field-scoped atomic $set with status=active (plus token_version & unlocked checks on
+        // email change) prevents overwriting concurrent admin disables, lockouts, or revocations.
+        let update_result = self
             .user_repo
             .update_profile_fields(
                 actor.user_id,
+                email_changed.then_some(user.token_version),
                 next_first_name,
                 next_last_name,
                 next_email,
@@ -181,19 +190,29 @@ impl ProfileService {
                 next_profile,
                 BsonDateTime::now(),
             )
-            .await?
-            .ok_or_else(|| {
-                AppError::forbidden(
-                    "ACCOUNT_INACTIVE",
-                    "Account is no longer active and cannot update its profile",
-                )
-            })?;
-        drop(_sa_guard);
+            .await;
+        if let Some(guard) = sa_guard {
+            guard.release().await;
+        }
+        let updated = update_result?.ok_or_else(|| {
+            AppError::forbidden(
+                "ACCOUNT_INACTIVE",
+                "Account is no longer active or session state changed; please retry",
+            )
+        })?;
 
         if email_changed {
-            self.refresh_token_repo
+            if let Err(err) = self
+                .refresh_token_repo
                 .revoke_all_for_user(updated.id)
-                .await?;
+                .await
+            {
+                warn!(
+                    user_id = %updated.id,
+                    error = %err,
+                    "Best-effort refresh token revocation failed after profile email change"
+                );
+            }
             self.permission_cache.invalidate_user(updated.id).await;
         }
 
@@ -273,19 +292,25 @@ impl ProfileService {
         }
 
         let new_hash = hash_password((*new_password).clone()).await?;
-        // Atomic $set + $inc prevents overwriting concurrent admin disables/role changes
-        // that occurred while Argon2id hashing was running.
+        // Atomic $set + $inc guarded on active status, token_version, and unlocked state prevents
+        // stale sessions from overwriting concurrent revocations, lockouts, or disables.
         let updated = self
             .user_repo
-            .update_password(user.id, &new_hash, BsonDateTime::now())
+            .update_password(user.id, user.token_version, &new_hash, BsonDateTime::now())
             .await?;
         if !updated {
             return Err(AppError::forbidden(
                 "ACCOUNT_INACTIVE",
-                "Account is no longer active and cannot update its password",
+                "Account is no longer active or session was revoked; cannot update password",
             ));
         }
-        self.refresh_token_repo.revoke_all_for_user(user.id).await?;
+        if let Err(err) = self.refresh_token_repo.revoke_all_for_user(user.id).await {
+            warn!(
+                user_id = %user.id,
+                error = %err,
+                "Best-effort refresh token revocation failed after password change"
+            );
+        }
         self.permission_cache.invalidate_user(user.id).await;
 
         self.audit_service
@@ -328,28 +353,44 @@ impl ProfileService {
             ));
         }
 
-        let deleted = {
-            let _sa_guard = self.super_admin_lock.lock().await;
+        let sa_guard = self.super_admin_lock.acquire().await?;
+        let delete_result = async {
+            let fresh_user = self
+                .user_repo
+                .find_by_id(user.id)
+                .await?
+                .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
             self.ensure_not_last_active_super_admin(
-                &user,
+                &fresh_user,
                 "Cannot delete the last active Super Administrator account",
             )
             .await?;
 
-            validate_user_memberships_for_account_delete(&self.organisation_repo, user.id).await?;
-            self.user_repo.delete_if_active(user.id).await?
-        };
+            validate_user_memberships_for_account_delete(
+                &self.organisation_repo,
+                &self.user_repo,
+                user.id,
+            )
+            .await?;
+            self.user_repo
+                .delete_if_active(user.id, user.token_version, BsonDateTime::now())
+                .await
+        }
+        .await;
+        sa_guard.release().await;
+        let deleted = delete_result?;
         if !deleted {
             if self.user_repo.find_by_id(user.id).await?.is_some() {
                 return Err(AppError::forbidden(
                     "ACCOUNT_INACTIVE",
-                    "Account is no longer active and cannot be deleted",
+                    "Account is no longer active or session was revoked and cannot be deleted",
                 ));
             }
             return Err(AppError::not_found("USER_NOT_FOUND", "User not found"));
         }
         finalize_user_memberships_on_account_delete(
             &self.organisation_repo,
+            &self.user_repo,
             &self.audit_service,
             actor,
             user.id,
@@ -405,38 +446,62 @@ impl ProfileService {
             let lockout_secs =
                 i64::try_from(self.settings.app.account_lockout_seconds).unwrap_or(900);
             let lockout_until = chrono_to_bson_dt(Utc::now() + Duration::seconds(lockout_secs));
-            if let Ok(Some(after_fail)) = self
+            match self
                 .user_repo
                 .record_failed_login(user.id, now, max_attempts, lockout_until)
                 .await
-                && after_fail.failed_login_attempts >= max_attempts
-                && after_fail.is_temporarily_locked(now)
             {
-                // Revoke active sessions whenever failed password confirmations reach lockout
-                // (even if the account was already locked via /auth/login before this attempt).
-                let _ = self.user_repo.increment_token_version(user.id, now).await;
-                let _ = self.refresh_token_repo.revoke_all_for_user(user.id).await;
-                self.permission_cache.invalidate_user(user.id).await;
-                self.audit_service
-                    .record(
-                        AuditEvent::by_actor(
-                            actor,
-                            "auth.account_locked",
-                            "auth",
-                            format!(
-                                "Temporarily locked account '{}' after {} failed password verification attempts",
-                                user.email, after_fail.failed_login_attempts
-                            ),
+                Ok(Some(after_fail))
+                    if after_fail.failed_login_attempts >= max_attempts
+                        && after_fail.is_temporarily_locked(now) =>
+                {
+                    // Revoke active sessions whenever failed password confirmations reach lockout
+                    // (even if the account was already locked via /auth/login before this attempt).
+                    if let Err(err) = self.user_repo.increment_token_version(user.id, now).await {
+                        warn!(
+                            user_id = %user.id,
+                            error = %err,
+                            "Failed to increment token_version during profile password lockout"
+                        );
+                    }
+                    if let Err(err) = self.refresh_token_repo.revoke_all_for_user(user.id).await {
+                        warn!(
+                            user_id = %user.id,
+                            error = %err,
+                            "Failed to revoke refresh tokens during profile password lockout"
+                        );
+                    }
+                    self.permission_cache.invalidate_user(user.id).await;
+                    self.audit_service
+                        .record(
+                            AuditEvent::by_actor(
+                                actor,
+                                "auth.account_locked",
+                                "auth",
+                                format!(
+                                    "Temporarily locked account '{}' after {} failed password verification attempts",
+                                    user.email, after_fail.failed_login_attempts
+                                ),
+                            )
+                            .with_resource(user.id.to_hex(), user.email.clone())
+                            .with_details(json!({
+                                "operation": operation,
+                                "failed_login_attempts": after_fail.failed_login_attempts,
+                                "lockout_seconds": self.settings.app.account_lockout_seconds,
+                            }))
+                            .as_warning(),
                         )
-                        .with_resource(user.id.to_hex(), user.email.clone())
-                        .with_details(json!({
-                            "operation": operation,
-                            "failed_login_attempts": after_fail.failed_login_attempts,
-                            "lockout_seconds": self.settings.app.account_lockout_seconds,
-                        }))
-                        .as_warning(),
-                    )
-                    .await;
+                        .await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        user_id = %user.id,
+                        operation,
+                        error = %err,
+                        "Failed to record invalid current password attempt"
+                    );
+                }
             }
         }
 

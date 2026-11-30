@@ -36,6 +36,7 @@ const ProfilePage = () => {
   const navigate = useNavigate();
   const [profileError, setProfileError] = useState(null);
   const [passwordError, setPasswordError] = useState(null);
+  const [sessionsError, setSessionsError] = useState(null);
   const [deleteError, setDeleteError] = useState(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
@@ -221,6 +222,7 @@ const ProfilePage = () => {
 
   const handleLogoutAll = async () => {
     if (revokingSessions) return;
+    setSessionsError(null);
     setRevokingSessions(true);
     try {
       await logoutAll();
@@ -231,7 +233,7 @@ const ProfilePage = () => {
       });
       navigate('/login', { replace: true, state: null });
     } catch (err) {
-      setProfileError(extractApiError(err, 'Failed to sign out all devices'));
+      setSessionsError(extractApiError(err, 'Failed to sign out all devices'));
     } finally {
       setRevokingSessions(false);
     }
@@ -436,6 +438,7 @@ const ProfilePage = () => {
           <Card withBorder radius="md" p="lg">
             <Stack gap="sm">
               <Title order={4}>Active Sessions</Title>
+              <ErrorAlert error={sessionsError} onClose={() => setSessionsError(null)} />
               <Text size="sm" c="dimmed">
                 Revoke all active access and refresh tokens across every browser and device.
               </Text>

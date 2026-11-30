@@ -65,6 +65,12 @@ jobs:
       - name: Lint with Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Security audit Rust dependencies
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          cargo-lock-path: backend/Cargo.lock
+
   test:
     name: Unit, API & MongoDB Integration Tests
     runs-on: ubuntu-latest

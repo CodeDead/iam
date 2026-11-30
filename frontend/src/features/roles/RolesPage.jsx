@@ -84,19 +84,28 @@ const RolesPage = () => {
 
   useEffect(() => {
     if (!hasPermission('permissions.read')) return;
-    let active = true;
-    fetchAllPages((catalogPage) => permissionService.list({ page: catalogPage, page_size: 100 }))
+    const controller = new AbortController();
+    fetchAllPages(
+      (catalogPage, signal) =>
+        permissionService.list(
+          { page: catalogPage, page_size: 100 },
+          signal ? { signal } : undefined
+        ),
+      { signal: controller.signal }
+    )
       .then((items) => {
-        if (active) {
+        if (!controller.signal.aborted) {
           setAllPermissions(items);
           setCatalogError(null);
         }
       })
       .catch((err) => {
-        if (active) setCatalogError(extractApiError(err, 'Failed to load permissions catalog'));
+        if (!controller.signal.aborted && err?.code !== 'ERR_CANCELED') {
+          setCatalogError(extractApiError(err, 'Failed to load permissions catalog'));
+        }
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [hasPermission]);
 

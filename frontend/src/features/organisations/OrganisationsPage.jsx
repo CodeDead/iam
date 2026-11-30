@@ -597,7 +597,10 @@ const OrganisationsPage = () => {
                                       ? `Manage members of ${org.name}`
                                       : `View members of ${org.name}`
                                   }
-                                  onClick={() => setMembersModalState({ org, actorRole })}
+                                  onClick={() => {
+                                    openMembersSeqRef.current += 1;
+                                    setMembersModalState({ org, actorRole });
+                                  }}
                                 >
                                   <IconUsers size={16} />
                                 </ActionIcon>
@@ -661,11 +664,16 @@ const OrganisationsPage = () => {
       <OrganisationMembersModal
         key={membersModalState.org ? `members-${membersModalState.org.id}` : 'members-closed'}
         opened={Boolean(membersModalState.org)}
-        onClose={() => setMembersModalState({ org: null, actorRole: null })}
+        onClose={() => {
+          openMembersSeqRef.current += 1;
+          setMembersModalState({ org: null, actorRole: null });
+        }}
         organisation={membersModalState.org}
         actorOrgRole={membersModalState.actorRole}
         onUpdated={(updated) => {
-          setMembersModalState((prev) => ({ ...prev, org: updated }));
+          setMembersModalState((prev) =>
+            prev.org?.id && prev.org.id === updated?.id ? { ...prev, org: updated } : prev
+          );
           triggerReload();
         }}
       />

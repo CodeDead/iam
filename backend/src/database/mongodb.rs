@@ -5,12 +5,14 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use mongodb::{
-    Client, Database, IndexModel,
+    Client, Collection, Database, IndexModel,
     bson::{DateTime as BsonDateTime, Document, doc},
+    error::ErrorKind,
     options::{ClientOptions, Collation, CollationStrength, IndexOptions},
 };
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::{
     common::errors::AppError,
@@ -28,6 +30,167 @@ use crate::{
 };
 
 const READINESS_PING_CACHE_TTL: Duration = Duration::from_secs(1);
+pub const SYSTEM_LOCKS_COLLECTION: &str = "system_locks";
+const DISTRIBUTED_LOCK_TTL_SECS: i64 = 15;
+const DISTRIBUTED_LOCK_ACQUIRE_ATTEMPTS: usize = 60;
+const DISTRIBUTED_LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Local + optional MongoDB-backed distributed lease mutex for serializing
+/// security-critical invariants (such as last active Super Administrator checks)
+/// across both single-process workers and multi-replica deployments.
+#[derive(Clone)]
+pub struct DistributedMutex {
+    local: Arc<AsyncMutex<()>>,
+    collection: Option<Collection<Document>>,
+    lock_name: &'static str,
+}
+
+pub struct DistributedMutexGuard {
+    _local: OwnedMutexGuard<()>,
+    collection: Option<Collection<Document>>,
+    lock_name: &'static str,
+    owner: Option<String>,
+}
+
+impl DistributedMutex {
+    pub fn in_process(lock_name: &'static str) -> Self {
+        Self {
+            local: Arc::new(AsyncMutex::new(())),
+            collection: None,
+            lock_name,
+        }
+    }
+
+    pub fn with_mongodb(lock_name: &'static str, db: &Database) -> Self {
+        Self {
+            local: Arc::new(AsyncMutex::new(())),
+            collection: Some(db.collection(SYSTEM_LOCKS_COLLECTION)),
+            lock_name,
+        }
+    }
+
+    pub async fn acquire(&self) -> Result<DistributedMutexGuard, AppError> {
+        let local_guard = Arc::clone(&self.local).lock_owned().await;
+        let Some(ref coll) = self.collection else {
+            return Ok(DistributedMutexGuard {
+                _local: local_guard,
+                collection: None,
+                lock_name: self.lock_name,
+                owner: None,
+            });
+        };
+
+        let owner = Uuid::new_v4().to_string();
+        for _ in 0..DISTRIBUTED_LOCK_ACQUIRE_ATTEMPTS {
+            let now = BsonDateTime::now();
+            let expires_at = chrono_to_bson_dt(
+                Utc::now() + chrono::Duration::seconds(DISTRIBUTED_LOCK_TTL_SECS),
+            );
+
+            // Attempt atomic takeover of an expired lease first.
+            let takeover = coll
+                .update_one(
+                    doc! {
+                        "_id": self.lock_name,
+                        "expires_at": { "$lte": now },
+                    },
+                    doc! {
+                        "$set": {
+                            "owner": &owner,
+                            "expires_at": expires_at,
+                        }
+                    },
+                )
+                .await?;
+            if takeover.modified_count == 1 {
+                return Ok(DistributedMutexGuard {
+                    _local: local_guard,
+                    collection: Some(coll.clone()),
+                    lock_name: self.lock_name,
+                    owner: Some(owner),
+                });
+            }
+
+            // Otherwise attempt atomic insert of a new lease document.
+            match coll
+                .insert_one(doc! {
+                    "_id": self.lock_name,
+                    "owner": &owner,
+                    "expires_at": expires_at,
+                })
+                .await
+            {
+                Ok(_) => {
+                    return Ok(DistributedMutexGuard {
+                        _local: local_guard,
+                        collection: Some(coll.clone()),
+                        lock_name: self.lock_name,
+                        owner: Some(owner),
+                    });
+                }
+                Err(err) if is_duplicate_key_error(&err) => {
+                    tokio::time::sleep(DISTRIBUTED_LOCK_RETRY_DELAY).await;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        Err(AppError::service_unavailable(
+            "LOCK_CONTENTION",
+            "A conflicting administrative operation is in progress; please retry shortly",
+        ))
+    }
+}
+
+impl DistributedMutexGuard {
+    pub async fn release(mut self) {
+        if let (Some(coll), Some(owner)) = (self.collection.take(), self.owner.take())
+            && let Err(err) = coll
+                .delete_one(doc! { "_id": self.lock_name, "owner": owner })
+                .await
+        {
+            warn!(
+                lock_name = self.lock_name,
+                error = %err,
+                "Failed to release distributed lock lease"
+            );
+        }
+    }
+}
+
+impl Drop for DistributedMutexGuard {
+    fn drop(&mut self) {
+        if let (Some(coll), Some(owner)) = (self.collection.take(), self.owner.take()) {
+            let lock_name = self.lock_name;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(err) = coll
+                        .delete_one(doc! { "_id": lock_name, "owner": owner })
+                        .await
+                    {
+                        warn!(
+                            lock_name,
+                            error = %err,
+                            "Best-effort distributed lock release failed on drop"
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn is_duplicate_key_error(err: &mongodb::error::Error) -> bool {
+    match *err.kind {
+        ErrorKind::Write(mongodb::error::WriteFailure::WriteError(ref w)) => w.code == 11000,
+        ErrorKind::Command(ref c) => c.code == 11000,
+        _ => false,
+    }
+}
+
+fn is_index_not_found_error(err: &mongodb::error::Error) -> bool {
+    matches!(*err.kind, ErrorKind::Command(ref c) if c.code == 27)
+}
 
 #[derive(Clone)]
 pub struct MongoDb {
@@ -170,6 +333,7 @@ impl MongoDb {
                     .options(
                         IndexOptions::builder()
                             .unique(true)
+                            .collation(case_insensitive_collation())
                             .name("role_name_unique".to_string())
                             .build(),
                     )
@@ -266,6 +430,22 @@ impl MongoDb {
                     )
                     .build(),
                 IndexModel::builder()
+                    .keys(doc! { "user_id": 1, "revoked_at": 1, "expires_at": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("user_active_tokens_idx".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "revoked_at": 1, "expires_at": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("active_tokens_idx".to_string())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
                     .keys(doc! { "expires_at": 1 })
                     .options(
                         IndexOptions::builder()
@@ -308,9 +488,32 @@ impl MongoDb {
                     );
                 }
             }
-        } else {
-            let _ = refresh_tokens.drop_index("revoked_at_ttl").await;
+        } else if let Err(err) = refresh_tokens.drop_index("revoked_at_ttl").await
+            && !is_index_not_found_error(&err)
+        {
+            warn!(
+                error = %err,
+                "Failed to drop refresh_tokens revoked_at_ttl index"
+            );
         }
+
+        // System distributed locks collection TTL index
+        let system_locks = self
+            .database
+            .collection::<Document>(SYSTEM_LOCKS_COLLECTION);
+        system_locks
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "expires_at": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .expire_after(Duration::from_secs(0))
+                            .name("system_locks_expires_at_ttl".to_string())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
 
         // Revoked access token JTI denylist collection (auto-expires at JWT exp)
         let revoked_access_tokens = self
@@ -469,8 +672,13 @@ impl MongoDb {
                     );
                 }
             }
-        } else {
-            let _ = audit_logs.drop_index("audit_created_at_ttl").await;
+        } else if let Err(err) = audit_logs.drop_index("audit_created_at_ttl").await
+            && !is_index_not_found_error(&err)
+        {
+            warn!(
+                error = %err,
+                "Failed to drop audit_logs audit_created_at_ttl index"
+            );
         }
 
         info!("MongoDB indexes verified");

@@ -5,7 +5,7 @@ use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    options::{CountOptions, FindOptions},
+    options::{AggregateOptions, CountOptions, FindOptions},
 };
 
 use crate::{
@@ -42,6 +42,8 @@ pub trait AuditLogRepository: Send + Sync {
     async fn create(&self, entry: &AuditLog) -> Result<AuditLog, AppError>;
     async fn find_by_id(&self, id: ObjectId) -> Result<Option<AuditLog>, AppError>;
     async fn find_all(&self, filter: &AuditLogFilter) -> Result<(Vec<AuditLog>, u64), AppError>;
+    async fn find_recent(&self, limit: u64) -> Result<Vec<AuditLog>, AppError>;
+    async fn find_latest_by_action(&self, action: &str) -> Result<Option<AuditLog>, AppError>;
     async fn count_all(&self) -> Result<u64, AppError>;
     async fn count_since(&self, since: BsonDateTime) -> Result<u64, AppError>;
     async fn count_action_since(&self, action: &str, since: BsonDateTime) -> Result<u64, AppError>;
@@ -143,24 +145,66 @@ impl AuditLogRepository for MongoAuditLogRepository {
         Ok((items, total))
     }
 
+    async fn find_recent(&self, limit: u64) -> Result<Vec<AuditLog>, AppError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(20);
+        let options = FindOptions::builder()
+            .limit(limit_i64)
+            .sort(doc! { "created_at": -1, "_id": -1 })
+            .max_time(Duration::from_secs(10))
+            .build();
+        let cursor = self.collection.find(doc! {}).with_options(options).await?;
+        let items: Vec<AuditLog> = cursor.try_collect().await?;
+        Ok(items)
+    }
+
+    async fn find_latest_by_action(&self, action: &str) -> Result<Option<AuditLog>, AppError> {
+        let options = FindOptions::builder()
+            .limit(1)
+            .sort(doc! { "created_at": -1, "_id": -1 })
+            .max_time(Duration::from_secs(10))
+            .build();
+        let cursor = self
+            .collection
+            .find(doc! { "action": action })
+            .with_options(options)
+            .await?;
+        let mut items: Vec<AuditLog> = cursor.try_collect().await?;
+        Ok(items.pop())
+    }
+
     async fn count_all(&self) -> Result<u64, AppError> {
-        Ok(self.collection.count_documents(doc! {}).await?)
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        Ok(self
+            .collection
+            .count_documents(doc! {})
+            .with_options(opts)
+            .await?)
     }
 
     async fn count_since(&self, since: BsonDateTime) -> Result<u64, AppError> {
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         Ok(self
             .collection
             .count_documents(doc! { "created_at": { "$gte": since } })
+            .with_options(opts)
             .await?)
     }
 
     async fn count_action_since(&self, action: &str, since: BsonDateTime) -> Result<u64, AppError> {
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         Ok(self
             .collection
             .count_documents(doc! {
                 "action": action,
                 "created_at": { "$gte": since }
             })
+            .with_options(opts)
             .await?)
     }
 
@@ -222,7 +266,14 @@ impl AuditLogRepository for MongoAuditLogRepository {
             doc! { "$limit": 31 },
         ];
 
-        let cursor = self.collection.aggregate(pipeline).await?;
+        let opts = AggregateOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        let cursor = self
+            .collection
+            .aggregate(pipeline)
+            .with_options(opts)
+            .await?;
         let docs: Vec<Document> = cursor.try_collect().await?;
         let mut buckets = Vec::with_capacity(docs.len());
         for d in docs {
@@ -250,7 +301,14 @@ impl AuditLogRepository for MongoAuditLogRepository {
             doc! { "$limit": 10 },
         ];
 
-        let cursor = self.collection.aggregate(pipeline).await?;
+        let opts = AggregateOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        let cursor = self
+            .collection
+            .aggregate(pipeline)
+            .with_options(opts)
+            .await?;
         let docs: Vec<Document> = cursor.try_collect().await?;
         let mut results = Vec::with_capacity(docs.len());
         for d in docs {

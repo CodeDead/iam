@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use mongodb::bson::{DateTime as BsonDateTime, oid::ObjectId};
 use serde_json::json;
@@ -137,7 +140,8 @@ impl RoleService {
         let permissions = self
             .resolve_and_validate_permissions(&req.permission_ids)
             .await?;
-        self.ensure_actor_holds_permissions(actor, &permissions)?;
+        self.ensure_actor_holds_permissions(actor, &permissions)
+            .await?;
 
         let now = BsonDateTime::now();
         let role = Role {
@@ -274,13 +278,13 @@ impl RoleService {
         let fallback_role = self.role_repo.find_by_name(ROLE_USER).await?;
         if !actor.is_super_admin
             && let Some(ref fallback) = fallback_role
-            && self.user_repo.count_users_with_only_role(role_id).await? > 0
         {
             let fallback_perms = self
                 .permission_repo
                 .find_by_ids(&fallback.permissions)
                 .await?;
-            self.ensure_actor_holds_permissions(actor, &fallback_perms)?;
+            self.ensure_actor_holds_permissions(actor, &fallback_perms)
+                .await?;
         }
         let fallback_role_id = fallback_role.map(|r| r.id);
 
@@ -347,7 +351,8 @@ impl RoleService {
         let permissions = self
             .resolve_and_validate_permissions(&req.permission_ids)
             .await?;
-        self.ensure_actor_holds_permissions(actor, &permissions)?;
+        self.ensure_actor_holds_permissions(actor, &permissions)
+            .await?;
 
         if role.name == ROLE_SUPER_ADMIN {
             let names: HashSet<&str> = permissions.iter().map(|p| p.name.as_str()).collect();
@@ -422,14 +427,15 @@ impl RoleService {
             .into_iter()
             .collect();
         let all_roles = self.role_repo.find_by_ids(&all_role_ids).await?;
+        let role_map: HashMap<ObjectId, &Role> = all_roles.iter().map(|r| (r.id, r)).collect();
 
         Ok(users
             .into_iter()
             .map(|u| {
-                let summaries: Vec<RoleSummary> = all_roles
+                let summaries: Vec<RoleSummary> = u
+                    .roles
                     .iter()
-                    .filter(|r| u.roles.contains(&r.id))
-                    .map(RoleSummary::from)
+                    .filter_map(|rid| role_map.get(rid).map(|r| RoleSummary::from(*r)))
                     .collect();
                 UserResponse::from_user(u, summaries, None)
             })
@@ -485,7 +491,11 @@ impl RoleService {
         actor: &AuthenticatedUser,
         role: &Role,
     ) -> Result<(), AppError> {
-        if actor.is_super_admin {
+        let actor_access = self
+            .permission_cache
+            .resolve_user_access_uncached(&actor.role_ids, &self.role_repo, &self.permission_repo)
+            .await?;
+        if actor_access.is_super_admin {
             return Ok(());
         }
 
@@ -495,13 +505,10 @@ impl RoleService {
 
         let existing_perms = self.permission_repo.find_by_ids(&role.permissions).await?;
         for perm in existing_perms {
-            if !actor.has_permission(&perm.name) {
+            if !actor_access.permissions.contains(&perm.name) {
                 return Err(AppError::forbidden(
                     "PRIVILEGE_ESCALATION_DENIED",
-                    format!(
-                        "Cannot modify or delete a role containing permission '{}' that you do not hold",
-                        perm.name
-                    ),
+                    "Cannot modify or delete a role containing permissions that you do not hold",
                 ));
             }
         }
@@ -509,23 +516,24 @@ impl RoleService {
         Ok(())
     }
 
-    fn ensure_actor_holds_permissions(
+    async fn ensure_actor_holds_permissions(
         &self,
         actor: &AuthenticatedUser,
         permissions: &[Permission],
     ) -> Result<(), AppError> {
-        if actor.is_super_admin {
+        let actor_access = self
+            .permission_cache
+            .resolve_user_access_uncached(&actor.role_ids, &self.role_repo, &self.permission_repo)
+            .await?;
+        if actor_access.is_super_admin {
             return Ok(());
         }
 
         for perm in permissions {
-            if !actor.has_permission(&perm.name) {
+            if !actor_access.permissions.contains(&perm.name) {
                 return Err(AppError::forbidden(
                     "PRIVILEGE_ESCALATION_DENIED",
-                    format!(
-                        "Cannot grant permission '{}' that you do not hold",
-                        perm.name
-                    ),
+                    "Cannot grant permissions that you do not hold",
                 ));
             }
         }

@@ -28,6 +28,9 @@ const PermissionRolesModal = ({ permission, onClose }) => {
 
     return () => {
       active = false;
+      setState((prev) =>
+        prev.loadedId !== null ? { loadedId: null, roles: [], error: null } : prev
+      );
     };
   }, [permissionId]);
 

@@ -28,6 +28,10 @@ RUN node .yarn/releases/yarn-4.19.0.cjs build && node -e ' \
       if (parsed.username || parsed.password) { \
         throw new Error("VITE_API_BASE_URL must not contain embedded credentials"); \
       } \
+      const isLoopback = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname.toLowerCase()); \
+      if (parsed.protocol === "http:" && !isLoopback) { \
+        throw new Error("VITE_API_BASE_URL must use https:// for non-loopback origins"); \
+      } \
       extra = " " + parsed.origin; \
     } else if (!raw.startsWith("/") || raw.startsWith("//")) { \
       throw new Error("VITE_API_BASE_URL must be an http(s):// URL or a root-relative path starting with a single /"); \
@@ -47,6 +51,8 @@ FROM nginxinc/nginx-unprivileged:stable-alpine AS runtime
 COPY --from=builder /app/security-headers.rendered.inc /etc/nginx/conf.d/security-headers.inc
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder /app/dist /usr/share/nginx/html
+
+USER 101
 
 EXPOSE 8080
 

@@ -35,6 +35,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Start MongoDB 9 single-node replica set (rs0)
+        working-directory: .
+        run: |
+          docker run -d --name ci-mongodb -p 127.0.0.1:27017:27017 mongo:9 mongod --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do
+            if docker exec ci-mongodb mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec ci-mongodb mongosh --quiet --eval "rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: '127.0.0.1:27017' }] })"
+          for i in $(seq 1 30); do
+            if docker exec ci-mongodb mongosh --quiet --eval 'if (!db.hello().isWritablePrimary) quit(1)' >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "MongoDB replica set failed to elect primary"
+          exit 1
+
       - name: Install Rust 1.100.0 toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -47,10 +67,23 @@ jobs:
           workspaces: backend -> target
 
       - name: Format, clippy & test backend
+        env:
+          MONGODB_TEST_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+
+      - name: Security audit Rust dependencies
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          cargo-lock-path: backend/Cargo.lock
+
+      - name: Stop MongoDB container
+        if: always()
+        working-directory: .
+        run: docker rm -f ci-mongodb || true
 
   verify-frontend:
     name: Verify Frontend Lint, Tests & Audit
@@ -144,26 +177,29 @@ jobs:
 
       - name: Validate VITE_API_BASE_URL build arg
         id: api_url
+        shell: bash
         env:
           INPUT_URL: ${{ inputs.vite_api_base_url }}
           VAR_URL: ${{ vars.VITE_API_BASE_URL }}
         run: |
           raw_input="${INPUT_URL}"
           raw="${raw_input:-${VAR_URL:-/api/v1}}"
-          raw="$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          # Trim only leading/trailing spaces and tabs (preserve newlines so control-char check catches them)
+          raw="${raw#"${raw%%[!$' \t']*}"}"
+          raw="${raw%"${raw##*[!$' \t']}"}"
           if [ -z "$raw" ]; then
             raw="/api/v1"
           fi
-          if printf '%s' "$raw" | grep -qE $'[\r\n[:cntrl:][:space:]]'; then
+          if [[ "$raw" =~ [[:cntrl:][:space:]] ]]; then
             echo "VITE_API_BASE_URL must not contain whitespace or control characters" >&2
             exit 1
           fi
-          if ! printf '%s' "$raw" | grep -qE '^(https?://[^/[:space:]]+(/.*)?|/([^/].*)?)$'; then
-            echo "VITE_API_BASE_URL must be a relative path starting with / (not //) or an http(s):// URL" >&2
+          if [[ ! "$raw" =~ ^(https://[^/[:space:]]+(/.*)?|http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?|/([^/[:space:]].*)?)$ ]]; then
+            echo "VITE_API_BASE_URL must be a root-relative path starting with / (not //), an https:// URL, or a loopback http:// URL" >&2
             exit 1
           fi
           is_custom="false"
-          if [ -n "$(printf '%s' "$raw_input" | tr -d '[:space:]')" ]; then
+          if [[ -n "${raw_input//[[:space:]]/}" ]]; then
             is_custom="true"
           fi
           printf 'value=%s\n' "$raw" >> "$GITHUB_OUTPUT"

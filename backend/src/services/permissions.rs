@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use mongodb::bson::{DateTime as BsonDateTime, oid::ObjectId};
 use serde_json::json;
@@ -306,35 +306,40 @@ impl PermissionService {
         actor: &AuthenticatedUser,
         perm: &Permission,
     ) -> Result<(), AppError> {
-        if actor.is_super_admin {
+        let actor_access = self
+            .permission_cache
+            .resolve_user_access_uncached(&actor.role_ids, &self.role_repo, &self.permission_repo)
+            .await?;
+        if actor_access.is_super_admin {
             return Ok(());
         }
-        if !actor.has_permission(&perm.name) {
+        if !actor_access.permissions.contains(&perm.name) {
             return Err(AppError::forbidden(
                 "PRIVILEGE_ESCALATION_DENIED",
-                format!(
-                    "Cannot modify or delete permission '{}' that you do not hold",
-                    perm.name
-                ),
+                "Cannot modify or delete a permission that you do not hold",
             ));
         }
         let roles = self.role_repo.find_all_by_permission_id(perm.id).await?;
-        for role in roles {
+        let mut affected_perm_ids: HashSet<ObjectId> = HashSet::new();
+        for role in &roles {
             if role.is_system {
                 return Err(AppError::forbidden(
                     "PRIVILEGE_ESCALATION_DENIED",
                     "Only a Super Administrator can modify or delete a permission assigned to a system role",
                 ));
             }
-            let role_perms = self.permission_repo.find_by_ids(&role.permissions).await?;
+            for &pid in &role.permissions {
+                affected_perm_ids.insert(pid);
+            }
+        }
+        if !affected_perm_ids.is_empty() {
+            let perm_id_vec: Vec<ObjectId> = affected_perm_ids.into_iter().collect();
+            let role_perms = self.permission_repo.find_by_ids(&perm_id_vec).await?;
             for rp in role_perms {
-                if !actor.has_permission(&rp.name) {
+                if !actor_access.permissions.contains(&rp.name) {
                     return Err(AppError::forbidden(
                         "PRIVILEGE_ESCALATION_DENIED",
-                        format!(
-                            "Cannot modify or delete permission '{}' because it affects a role holding permission '{}' that you do not hold",
-                            perm.name, rp.name
-                        ),
+                        "Cannot modify or delete a permission assigned to a role holding permissions that you do not hold",
                     ));
                 }
             }

@@ -272,6 +272,7 @@ pub fn configure_routes(
                     .service(
                         web::resource("")
                             .guard(guard::Post())
+                            .wrap(org_invite_limiter.clone())
                             .to(org_ctrl::create_organisation),
                     )
                     .service(
@@ -302,7 +303,7 @@ pub fn configure_routes(
                     .service(
                         web::resource("/{id}/members")
                             .guard(guard::Post())
-                            .wrap(org_invite_limiter)
+                            .wrap(org_invite_limiter.clone())
                             .to(org_ctrl::add_organisation_member),
                     )
                     .service(
@@ -313,6 +314,7 @@ pub fn configure_routes(
                     .service(
                         web::resource("/{id}/members/{user_id}")
                             .guard(guard::Delete())
+                            .wrap(org_invite_limiter)
                             .to(org_ctrl::remove_organisation_member),
                     ),
             )

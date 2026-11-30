@@ -15,7 +15,7 @@ export const organisationService = {
   },
 
   async getById(id) {
-    const response = await apiClient.get(`/organisations/${id}`);
+    const response = await apiClient.get(`/organisations/${encodeURIComponent(id)}`);
     return response.data.data;
   },
 
@@ -25,35 +25,43 @@ export const organisationService = {
   },
 
   async update(id, payload) {
-    const response = await apiClient.put(`/organisations/${id}`, payload);
+    const response = await apiClient.put(`/organisations/${encodeURIComponent(id)}`, payload);
     return response.data.data;
   },
 
   async remove(id) {
-    await apiClient.delete(`/organisations/${id}`);
+    await apiClient.delete(`/organisations/${encodeURIComponent(id)}`);
   },
 
   async addMember(id, payload) {
-    const response = await apiClient.post(`/organisations/${id}/members`, payload);
+    const response = await apiClient.post(
+      `/organisations/${encodeURIComponent(id)}/members`,
+      payload
+    );
     return response.data.data;
   },
 
   async updateMember(id, userId, payload) {
-    const response = await apiClient.patch(`/organisations/${id}/members/${userId}`, payload);
+    const response = await apiClient.patch(
+      `/organisations/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`,
+      payload
+    );
     return response.data.data;
   },
 
   async removeMember(id, userId) {
-    const response = await apiClient.delete(`/organisations/${id}/members/${userId}`);
+    const response = await apiClient.delete(
+      `/organisations/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`
+    );
     return response.data.data;
   },
 
   async acceptInvitation(id) {
-    const response = await apiClient.post(`/organisations/${id}/accept`);
+    const response = await apiClient.post(`/organisations/${encodeURIComponent(id)}/accept`);
     return response.data.data;
   },
 
   async leave(id) {
-    await apiClient.post(`/organisations/${id}/leave`);
+    await apiClient.post(`/organisations/${encodeURIComponent(id)}/leave`);
   },
 };

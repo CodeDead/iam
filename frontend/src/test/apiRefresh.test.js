@@ -698,4 +698,74 @@ describe('API Token Refresh Concurrency & Session Expiry Handling', () => {
       globalThis.BroadcastChannel = originalBC;
     }
   });
+
+  it('aborts an in-flight refresh when another tab broadcasts AUTH_REFRESHED (prevents clobbering new login)', async () => {
+    const channels = [];
+    class FakeBroadcastChannel {
+      constructor(name) {
+        this.name = name;
+        this.onmessage = null;
+        channels.push(this);
+      }
+      postMessage(data) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name && typeof ch.onmessage === 'function') {
+            ch.onmessage({ data });
+          }
+        }
+      }
+      close() {}
+    }
+
+    const originalBC = globalThis.BroadcastChannel;
+    globalThis.BroadcastChannel = FakeBroadcastChannel;
+    resetCrossTabSyncState();
+
+    const onRefreshed = vi.fn();
+    const onExpired = vi.fn();
+    setAuthTokens({ accessToken: 'old-tab-token', csrfToken: 'old-csrf' });
+    setSessionCallbacks({ onRefreshed, onExpired });
+
+    let rejectStaleRefresh;
+    vi.spyOn(refreshClient, 'post').mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectStaleRefresh = reject;
+        })
+    );
+
+    try {
+      const pendingRefresh = performTokenRefresh();
+
+      const tabA = new FakeBroadcastChannel('codedead-iam-auth-sync');
+      tabA.postMessage({
+        type: 'AUTH_REFRESHED',
+        established: true,
+        sentAt: Date.now() + 10,
+        payload: {
+          access_token: 'tab-a-new-login-token',
+          csrf_token: 'tab-a-new-csrf',
+          user: { id: 'u-new', email: 'new@example.com', roles: [] },
+          permissions: ['profile.read'],
+        },
+      });
+
+      const err = new Error('Old token revoked');
+      err.response = { status: 401 };
+      rejectStaleRefresh(err);
+
+      await expect(pendingRefresh).rejects.toThrow('Old token revoked');
+      expect(getAccessToken()).toBe('tab-a-new-login-token');
+      expect(onExpired).not.toHaveBeenCalled();
+    } finally {
+      globalThis.BroadcastChannel = originalBC;
+    }
+  });
+
+  it('canonicalizes string redirect paths with query strings and dot segments', () => {
+    expect(resolvePostLoginRedirect('/login?next=/users', ['users.read'])).toBe('/');
+    expect(resolvePostLoginRedirect('/users/../login', ['users.read'])).toBe('/');
+    expect(resolvePostLoginRedirect('/users?page=2', [])).toBe('/');
+    expect(resolvePostLoginRedirect('/users?page=2', ['users.read'])).toBe('/users?page=2');
+  });
 });

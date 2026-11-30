@@ -560,10 +560,17 @@ impl AuthService {
                 self.refresh_token_repo
                     .revoke_family(&stored.family_id)
                     .await?;
-                let _ = self
+                if let Err(err) = self
                     .user_repo
                     .increment_token_version(stored.user_id, now)
-                    .await;
+                    .await
+                {
+                    warn!(
+                        user_id = %stored.user_id,
+                        error = %err,
+                        "Failed to increment token_version during refresh token reuse remediation"
+                    );
+                }
                 self.permission_cache.invalidate_user(stored.user_id).await;
                 let user_email = self
                     .user_repo
@@ -751,7 +758,13 @@ impl AuthService {
             self.refresh_token_repo
                 .revoke_family(&stored.family_id)
                 .await?;
-            let _ = self.user_repo.increment_token_version(user.id, now).await;
+            if let Err(err) = self.user_repo.increment_token_version(user.id, now).await {
+                warn!(
+                    user_id = %user.id,
+                    error = %err,
+                    "Failed to increment token_version during concurrent refresh token reuse remediation"
+                );
+            }
             self.permission_cache.invalidate_user(user.id).await;
             self.audit_service
                 .record(
@@ -840,10 +853,17 @@ impl AuthService {
                     self.refresh_token_repo
                         .revoke_family(&stored.family_id)
                         .await?;
-                    let _ = self
+                    if let Err(err) = self
                         .user_repo
                         .increment_token_version(stored.user_id, now)
-                        .await;
+                        .await
+                    {
+                        warn!(
+                            user_id = %stored.user_id,
+                            error = %err,
+                            "Failed to increment token_version during logout token reuse remediation"
+                        );
+                    }
                     self.permission_cache.invalidate_user(stored.user_id).await;
                     let user_email = self
                         .user_repo

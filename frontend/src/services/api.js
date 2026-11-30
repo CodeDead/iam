@@ -33,13 +33,20 @@ function notifySyncWaiters(event) {
   }
 }
 
-function isTransientRefreshError(err) {
+export function isTransientRefreshError(err) {
   const status = err?.response?.status;
   if (typeof status === 'number') {
     return status >= 500 || status === 429;
   }
   const code = err?.code;
   return code === 'ERR_NETWORK' || code === 'ECONNABORTED' || code === 'ETIMEDOUT';
+}
+
+function isStaleTimestamp(sentAt, threshold) {
+  if (threshold <= 0) {
+    return false;
+  }
+  return typeof sentAt !== 'number' || sentAt <= threshold;
 }
 
 function handleBroadcastMessage(event) {
@@ -52,13 +59,21 @@ function handleBroadcastMessage(event) {
     // Reject late or stale refresh broadcasts while logging out or sent prior to a local logout/login.
     if (
       isLoggingOut ||
-      (typeof message.sentAt === 'number' &&
-        (message.sentAt < lastLoggedOutAt || message.sentAt < lastSessionEstablishedAt))
+      isStaleTimestamp(message.sentAt, lastLoggedOutAt) ||
+      isStaleTimestamp(message.sentAt, lastSessionEstablishedAt)
     ) {
       return;
     }
+    // Advance authEpoch and discard any in-flight local refresh so a stale refresh response
+    // cannot overwrite the newer cross-tab session or broadcast AUTH_REFRESH_FAILED.
+    authEpoch += 1;
+    refreshPromise = null;
+    const now = Date.now();
     lastSyncedSession = message.payload;
-    lastSyncedAt = Date.now();
+    lastSyncedAt = now;
+    if (message.established) {
+      lastSessionEstablishedAt = now;
+    }
     setAuthTokens({
       accessToken: message.payload.access_token,
       csrfToken: message.payload.csrf_token,
@@ -68,7 +83,7 @@ function handleBroadcastMessage(event) {
     }
     notifySyncWaiters({ type: 'refreshed', data: message.payload });
   } else if (message.type === 'AUTH_LOGGED_OUT') {
-    if (typeof message.sentAt === 'number' && message.sentAt < lastSessionEstablishedAt) {
+    if (isStaleTimestamp(message.sentAt, lastSessionEstablishedAt)) {
       return;
     }
     lastSyncedSession = null;
@@ -83,8 +98,8 @@ function handleBroadcastMessage(event) {
     notifySyncWaiters({ type: 'logged_out' });
   } else if (message.type === 'AUTH_REFRESH_FAILED') {
     if (
-      typeof message.sentAt === 'number' &&
-      (message.sentAt < lastSessionEstablishedAt || message.sentAt < lastSyncedAt)
+      isStaleTimestamp(message.sentAt, lastSessionEstablishedAt) ||
+      isStaleTimestamp(message.sentAt, lastSyncedAt)
     ) {
       return;
     }
@@ -115,13 +130,18 @@ function ensureBroadcastChannel() {
   }
 }
 
-export function broadcastAuthRefreshed(data) {
+export function broadcastAuthRefreshed(data, { established = false } = {}) {
   const channel = ensureBroadcastChannel();
   if (!channel || !data?.access_token) {
     return;
   }
   try {
-    channel.postMessage({ type: 'AUTH_REFRESHED', payload: data, sentAt: Date.now() });
+    channel.postMessage({
+      type: 'AUTH_REFRESHED',
+      payload: data,
+      established: Boolean(established),
+      sentAt: Date.now(),
+    });
   } catch {
     // Ignore closed/unsupported channel errors.
   }
@@ -218,6 +238,28 @@ export function resetCrossTabSyncState() {
       // Ignore close errors.
     }
     authBroadcastChannel = null;
+  }
+}
+
+export async function coordinateAuthEstablishment(establishFn) {
+  const webLocks =
+    typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function'
+      ? navigator.locks
+      : null;
+
+  if (!webLocks) {
+    return establishFn();
+  }
+
+  try {
+    return await webLocks.request(AUTH_REFRESH_LOCK_NAME, () => establishFn());
+  } catch (err) {
+    // Only fall back when Web Locks itself is unavailable (SecurityError/NotSupportedError);
+    // rethrow API/application errors directly.
+    if (err?.name === 'SecurityError' || err?.name === 'NotSupportedError') {
+      return establishFn();
+    }
+    throw err;
   }
 }
 

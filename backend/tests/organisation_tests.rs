@@ -1420,3 +1420,329 @@ async fn org_read_without_users_read_redacts_member_pii() {
     assert_eq!(member["role"], "owner");
     assert_eq!(member["status"], "active");
 }
+
+#[actix_web::test]
+async fn manage_members_without_create_cannot_use_privileged_org_options_or_bypass_quota() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    // Login as Super Admin
+    let sa_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let sa_token = test::read_body_json::<Value, _>(sa_login).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create custom role with ONLY organisations.manage_members (no organisations.create)
+    let manage_members_perm_id = state
+        .permission_repo
+        .find_by_name("organisations.manage_members")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_hex();
+
+    let create_role = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "Member Coordinator",
+                "description": "Manages organisation members without global org create",
+                "permission_ids": [manage_members_perm_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_role.status(), StatusCode::CREATED);
+    let role_id = test::read_body_json::<Value, _>(create_role).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create a user with only Member Coordinator role
+    let create_user = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "first_name": "Member",
+                "last_name": "Coord",
+                "email": "coord@test.local",
+                "password": "StrongPassword123!",
+                "role_ids": [role_id]
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_user.status(), StatusCode::CREATED);
+    let coord_id = test::read_body_json::<Value, _>(create_user).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let coord_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "coord@test.local",
+                "password": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let coord_token = test::read_body_json::<Value, _>(coord_login).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Privileged bootstrap options must all be denied (403 PRIVILEGE_ESCALATION_DENIED)
+    for payload in [
+        json!({ "name": "Bypass Org 1", "include_creator": false, "initial_owner_email": "superadmin@test.local" }),
+        json!({ "name": "Bypass Org 2", "initial_owner_email": "superadmin@test.local" }),
+        json!({ "name": "Bypass Org 3", "initial_member_ids": [coord_id] }),
+    ] {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/organisations")
+                .insert_header(("Authorization", format!("Bearer {coord_token}")))
+                .set_json(payload)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value = test::read_body_json(resp).await;
+        assert_eq!(body["error"]["code"], "PRIVILEGE_ESCALATION_DENIED");
+    }
+
+    // Self-service quota (10 organisations) still applies without organisations.create
+    for idx in 1..=10 {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/organisations")
+                .insert_header(("Authorization", format!("Bearer {coord_token}")))
+                .set_json(json!({ "name": format!("Coord Self Org {idx}") }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    let over_quota = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/organisations")
+            .insert_header(("Authorization", format!("Bearer {coord_token}")))
+            .set_json(json!({ "name": "Coord Self Org 11" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(over_quota.status(), StatusCode::CONFLICT);
+    let over_quota_body: Value = test::read_body_json(over_quota).await;
+    assert_eq!(
+        over_quota_body["error"]["code"],
+        "ORGANISATION_LIMIT_REACHED"
+    );
+}
+
+#[actix_web::test]
+async fn disabled_co_owner_does_not_allow_orphaning_organisation() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let sa_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let sa_token = test::read_body_json::<Value, _>(sa_login).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Alice registers with an org; Bob registers and becomes co-owner
+    let alice_reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Alice",
+                "last_name": "ActiveOwner",
+                "email": "alice-active-owner@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!",
+                "organisation_name": "Continuity Corp"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(alice_reg.status(), StatusCode::CREATED);
+    let alice_body: Value = test::read_body_json(alice_reg).await;
+    let alice_token = alice_body["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let alice_id = alice_body["data"]["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let org_id = alice_body["data"]["organisation"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bob_reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Bob",
+                "last_name": "DisabledOwner",
+                "email": "bob-disabled-owner@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bob_reg.status(), StatusCode::CREATED);
+    let bob_body: Value = test::read_body_json(bob_reg).await;
+    let bob_token = bob_body["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bob_id = bob_body["data"]["user"]["id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/api/v1/organisations/{org_id}/members"))
+                .insert_header(("Authorization", format!("Bearer {alice_token}")))
+                .set_json(json!({ "email": "bob-disabled-owner@test.local" }))
+                .to_request(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/api/v1/organisations/{org_id}/accept"))
+                .insert_header(("Authorization", format!("Bearer {bob_token}")))
+                .to_request(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        test::call_service(
+            &app,
+            test::TestRequest::patch()
+                .uri(&format!("/api/v1/organisations/{org_id}/members/{bob_id}"))
+                .insert_header(("Authorization", format!("Bearer {alice_token}")))
+                .set_json(json!({ "role": "owner" }))
+                .to_request(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // Super Admin disables Bob's user account -> Alice is now the only owner with an Active account
+    assert_eq!(
+        test::call_service(
+            &app,
+            test::TestRequest::patch()
+                .uri(&format!("/api/v1/users/{bob_id}/status"))
+                .insert_header(("Authorization", format!("Bearer {sa_token}")))
+                .set_json(json!({ "status": "disabled" }))
+                .to_request(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // 1. Alice cannot demote herself to member (409 LAST_ORG_OWNER_PROTECTED)
+    let demote_self = test::call_service(
+        &app,
+        test::TestRequest::patch()
+            .uri(&format!(
+                "/api/v1/organisations/{org_id}/members/{alice_id}"
+            ))
+            .insert_header(("Authorization", format!("Bearer {alice_token}")))
+            .set_json(json!({ "role": "member" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(demote_self.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        test::read_body_json::<Value, _>(demote_self).await["error"]["code"],
+        "LAST_ORG_OWNER_PROTECTED"
+    );
+
+    // 2. Alice cannot leave Continuity Corp (409 LAST_ORG_OWNER_PROTECTED)
+    let leave_org = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("/api/v1/organisations/{org_id}/leave"))
+            .insert_header(("Authorization", format!("Bearer {alice_token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(leave_org.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        test::read_body_json::<Value, _>(leave_org).await["error"]["code"],
+        "LAST_ORG_OWNER_PROTECTED"
+    );
+
+    // 3. Alice cannot delete her account while Bob's co-owner account is disabled (409 LAST_ORG_OWNER_PROTECTED)
+    let delete_self = test::call_service(
+        &app,
+        test::TestRequest::delete()
+            .uri("/api/v1/profile")
+            .insert_header(("Authorization", format!("Bearer {alice_token}")))
+            .set_json(json!({ "current_password": "StrongPassword123!" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(delete_self.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        test::read_body_json::<Value, _>(delete_self).await["error"]["code"],
+        "LAST_ORG_OWNER_PROTECTED"
+    );
+}

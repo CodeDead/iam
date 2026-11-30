@@ -5,8 +5,9 @@ use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    options::{CountOptions, FindOptions},
+    options::{AggregateOptions, CountOptions, FindOptions},
 };
+use tracing::warn;
 
 use crate::{
     common::{errors::AppError, pagination::SortOrder},
@@ -36,6 +37,14 @@ pub struct OrganisationMembershipCounts {
     pub suspended: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct OrganisationSizeSummary {
+    pub id: ObjectId,
+    pub name: String,
+    pub member_count: u64,
+    pub active_member_count: u64,
+}
+
 #[async_trait]
 pub trait OrganisationRepository: Send + Sync {
     async fn create(&self, organisation: &Organisation) -> Result<Organisation, AppError>;
@@ -63,10 +72,15 @@ pub trait OrganisationRepository: Send + Sync {
     ) -> Result<bool, AppError>;
     async fn remove_member_from_all_organisations(&self, user_id: ObjectId)
     -> Result<(), AppError>;
+    async fn remove_member_from_organisations_excluding(
+        &self,
+        user_id: ObjectId,
+        excluded_org_ids: &[ObjectId],
+    ) -> Result<(), AppError>;
     async fn count_all(&self) -> Result<u64, AppError>;
     async fn count_created_since(&self, since: BsonDateTime) -> Result<u64, AppError>;
     async fn membership_counts(&self) -> Result<OrganisationMembershipCounts, AppError>;
-    async fn find_largest(&self, limit: u64) -> Result<Vec<Organisation>, AppError>;
+    async fn find_largest(&self, limit: u64) -> Result<Vec<OrganisationSizeSummary>, AppError>;
 }
 
 pub struct MongoOrganisationRepository {
@@ -267,9 +281,22 @@ impl OrganisationRepository for MongoOrganisationRepository {
         &self,
         user_id: ObjectId,
     ) -> Result<(), AppError> {
+        self.remove_member_from_organisations_excluding(user_id, &[])
+            .await
+    }
+
+    async fn remove_member_from_organisations_excluding(
+        &self,
+        user_id: ObjectId,
+        excluded_org_ids: &[ObjectId],
+    ) -> Result<(), AppError> {
+        let mut filter = doc! { "members.user_id": user_id };
+        if !excluded_org_ids.is_empty() {
+            filter.insert("_id", doc! { "$nin": excluded_org_ids });
+        }
         self.collection
             .update_many(
-                doc! { "members.user_id": user_id },
+                filter,
                 doc! {
                     "$pull": { "members": { "user_id": user_id } },
                     "$set": { "updated_at": BsonDateTime::now() },
@@ -281,13 +308,24 @@ impl OrganisationRepository for MongoOrganisationRepository {
     }
 
     async fn count_all(&self) -> Result<u64, AppError> {
-        Ok(self.collection.count_documents(doc! {}).await?)
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        Ok(self
+            .collection
+            .count_documents(doc! {})
+            .with_options(opts)
+            .await?)
     }
 
     async fn count_created_since(&self, since: BsonDateTime) -> Result<u64, AppError> {
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         Ok(self
             .collection
             .count_documents(doc! { "created_at": { "$gte": since } })
+            .with_options(opts)
             .await?)
     }
 
@@ -296,7 +334,14 @@ impl OrganisationRepository for MongoOrganisationRepository {
             doc! { "$unwind": "$members" },
             doc! { "$group": { "_id": "$members.status", "count": { "$sum": 1 } } },
         ];
-        let cursor = self.collection.aggregate(pipeline).await?;
+        let opts = AggregateOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        let cursor = self
+            .collection
+            .aggregate(pipeline)
+            .with_options(opts)
+            .await?;
         let docs: Vec<Document> = cursor.try_collect().await?;
         let mut counts = OrganisationMembershipCounts::default();
         for d in docs {
@@ -320,24 +365,72 @@ impl OrganisationRepository for MongoOrganisationRepository {
         Ok(counts)
     }
 
-    async fn find_largest(&self, limit: u64) -> Result<Vec<Organisation>, AppError> {
+    async fn find_largest(&self, limit: u64) -> Result<Vec<OrganisationSizeSummary>, AppError> {
         let limit_i64 = i64::try_from(limit).unwrap_or(8);
         let pipeline = vec![
             doc! {
-                "$addFields": {
-                    "_member_count": { "$size": { "$ifNull": ["$members", []] } }
+                "$project": {
+                    "name": 1,
+                    "member_count": { "$size": { "$ifNull": ["$members", []] } },
+                    "active_member_count": {
+                        "$size": {
+                            "$filter": {
+                                "input": { "$ifNull": ["$members", []] },
+                                "as": "m",
+                                "cond": { "$eq": ["$$m.status", OrganisationMemberStatus::Active.as_str()] }
+                            }
+                        }
+                    }
                 }
             },
-            doc! { "$sort": { "_member_count": -1, "name": 1 } },
+            doc! { "$sort": { "member_count": -1, "name": 1 } },
             doc! { "$limit": limit_i64 },
-            doc! { "$project": { "_member_count": 0 } },
         ];
-        let cursor = self.collection.aggregate(pipeline).await?;
+        let opts = AggregateOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        let cursor = self
+            .collection
+            .aggregate(pipeline)
+            .with_options(opts)
+            .await?;
         let docs: Vec<Document> = cursor.try_collect().await?;
         let mut orgs = Vec::with_capacity(docs.len());
         for d in docs {
-            if let Ok(org) = mongodb::bson::from_document::<Organisation>(d) {
-                orgs.push(org);
+            match (d.get_object_id("_id"), d.get_str("name")) {
+                (Ok(id), Ok(name)) => {
+                    let member_count = d
+                        .get_i64("member_count")
+                        .ok()
+                        .and_then(|v| u64::try_from(v).ok())
+                        .or_else(|| {
+                            d.get_i32("member_count")
+                                .ok()
+                                .and_then(|v| u64::try_from(v).ok())
+                        })
+                        .unwrap_or(0);
+                    let active_member_count = d
+                        .get_i64("active_member_count")
+                        .ok()
+                        .and_then(|v| u64::try_from(v).ok())
+                        .or_else(|| {
+                            d.get_i32("active_member_count")
+                                .ok()
+                                .and_then(|v| u64::try_from(v).ok())
+                        })
+                        .unwrap_or(0);
+                    orgs.push(OrganisationSizeSummary {
+                        id,
+                        name: name.to_string(),
+                        member_count,
+                        active_member_count,
+                    });
+                }
+                _ => {
+                    warn!(
+                        "Skipping malformed document returned by organisations find_largest aggregation"
+                    );
+                }
             }
         }
         Ok(orgs)

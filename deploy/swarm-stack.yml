@@ -33,6 +33,12 @@ services:
         uid: "10001"
         gid: "10001"
         mode: 0444
+      # Recommended: mount MONGODB_URI via a Docker Swarm secret instead of a plaintext env var:
+      # - source: codedead_mongodb_uri
+      #   target: /run/secrets/mongodb_uri
+      #   uid: "10001"
+      #   gid: "10001"
+      #   mode: 0400
     environment:
       APP_ENV: production
       SERVER_HOST: 0.0.0.0
@@ -182,6 +188,9 @@ secrets:
     external: true
   codedead_jwt_public_pem:
     external: true
+  # Uncomment alongside the backend secret mount above to pass MONGODB_URI via Swarm secrets:
+  # codedead_mongodb_uri:
+  #   external: true
 
 networks:
   proxy:

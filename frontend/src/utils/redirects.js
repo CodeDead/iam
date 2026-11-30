@@ -11,23 +11,36 @@ const BLOCKED_REDIRECT_PATHS = ['/login', '/register', '/forbidden', '/unauthori
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
 
 export function resolvePostLoginRedirect(fromLocation, permissions = []) {
-  const fromPath = typeof fromLocation === 'string' ? fromLocation : fromLocation?.pathname;
-  const fromSearch =
-    typeof fromLocation === 'object' && typeof fromLocation?.search === 'string'
-      ? fromLocation.search
-      : '';
+  const rawInput =
+    typeof fromLocation === 'string'
+      ? fromLocation
+      : typeof fromLocation?.pathname === 'string'
+        ? `${fromLocation.pathname}${typeof fromLocation?.search === 'string' ? fromLocation.search : ''}`
+        : null;
 
   if (
-    typeof fromPath !== 'string' ||
-    !fromPath.startsWith('/') ||
-    fromPath.startsWith('//') ||
-    fromPath.includes('\\') ||
-    CONTROL_CHAR_REGEX.test(fromPath)
+    typeof rawInput !== 'string' ||
+    !rawInput.startsWith('/') ||
+    rawInput.startsWith('//') ||
+    rawInput.includes('\\') ||
+    CONTROL_CHAR_REGEX.test(rawInput)
   ) {
     return '/';
   }
 
-  const normalizedPath = fromPath.replace(/\/+$/, '').toLowerCase() || '/';
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawInput, 'https://app.invalid');
+  } catch {
+    return '/';
+  }
+
+  if (parsedUrl.origin !== 'https://app.invalid' || !parsedUrl.pathname.startsWith('/')) {
+    return '/';
+  }
+
+  const canonicalPath = parsedUrl.pathname;
+  const normalizedPath = canonicalPath.replace(/\/+$/, '').toLowerCase() || '/';
   if (
     BLOCKED_REDIRECT_PATHS.some(
       (blocked) => normalizedPath === blocked || normalizedPath.startsWith(`${blocked}/`)
@@ -44,8 +57,10 @@ export function resolvePostLoginRedirect(fromLocation, permissions = []) {
   }
 
   const safeSearch =
-    fromSearch.startsWith('?') && !fromSearch.includes('\\') && !CONTROL_CHAR_REGEX.test(fromSearch)
-      ? fromSearch
+    parsedUrl.search.startsWith('?') &&
+    !parsedUrl.search.includes('\\') &&
+    !CONTROL_CHAR_REGEX.test(parsedUrl.search)
+      ? parsedUrl.search
       : '';
-  return `${fromPath}${safeSearch}`;
+  return `${canonicalPath}${safeSearch}`;
 }

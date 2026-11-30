@@ -373,3 +373,95 @@ async fn non_super_admin_cannot_strip_system_or_higher_privileged_roles() {
     .await;
     assert_eq!(delete_custom.status(), StatusCode::FORBIDDEN);
 }
+
+#[actix_web::test]
+async fn duplicate_role_names_are_rejected_case_insensitively_and_403_hides_permission_names() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let sa_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let sa_token = test::read_body_json::<Value, _>(sa_resp).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let first = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "Content Editor",
+                "description": "Edits content",
+                "permission_ids": []
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+
+    // Case-variant duplicate must be rejected with 409 CONFLICT
+    let duplicate = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "content editor",
+                "description": "Case-variant duplicate",
+                "permission_ids": []
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+
+    // Unprivileged user hitting a permission-protected endpoint receives generic 403 without permission name leakage
+    let reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Plain",
+                "last_name": "User",
+                "email": "plain@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let plain_token = test::read_body_json::<Value, _>(reg).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let forbidden = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {plain_token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let body: Value = test::read_body_json(forbidden).await;
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(
+        !msg.contains("roles.read"),
+        "403 error message must not leak internal permission name: {msg}"
+    );
+}

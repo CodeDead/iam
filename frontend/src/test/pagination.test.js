@@ -36,4 +36,18 @@ describe('fetchAllPages', () => {
     expect(result).toEqual([{ id: '1' }, { id: '2' }]);
     expect(fetchPage).toHaveBeenCalledTimes(2);
   });
+
+  it('stops fetching remaining pages when AbortSignal is aborted', async () => {
+    const controller = new AbortController();
+    const fetchPage = vi.fn().mockImplementation(async (page) => {
+      if (page === 1) {
+        controller.abort();
+      }
+      return { items: [{ id: String(page) }], total_pages: 5 };
+    });
+
+    const result = await fetchAllPages(fetchPage, { signal: controller.signal });
+    expect(result).toEqual([]);
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+  });
 });

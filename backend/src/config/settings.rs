@@ -226,6 +226,7 @@ pub struct Settings {
 const MAX_ACCESS_TOKEN_TTL_SECONDS: i64 = 86_400; // 24 hours
 const MAX_REFRESH_TOKEN_TTL_SECONDS: i64 = 31_536_000; // 365 days
 const MAX_ACCOUNT_LOCKOUT_SECONDS: u64 = 2_592_000; // 30 days
+const MAX_PERMISSION_CACHE_TTL_SECONDS: u64 = 300; // 5 minutes
 const MAX_AUDIT_LOG_RETENTION_DAYS: u64 = (i32::MAX as u64) / 86_400; // MongoDB TTL expireAfterSeconds 32-bit int ceiling
 const MAX_REVOKED_TOKEN_RETENTION_SECONDS: u64 = i32::MAX as u64;
 
@@ -302,6 +303,12 @@ impl Settings {
         if self.app.audit_log_retention_days > MAX_AUDIT_LOG_RETENTION_DAYS {
             return Err(AppError::Internal(format!(
                 "AUDIT_LOG_RETENTION_DAYS must be at most {MAX_AUDIT_LOG_RETENTION_DAYS} days"
+            )));
+        }
+
+        if self.app.permission_cache_ttl_seconds > MAX_PERMISSION_CACHE_TTL_SECONDS {
+            return Err(AppError::Internal(format!(
+                "PERMISSION_CACHE_TTL_SECONDS must be at most {MAX_PERMISSION_CACHE_TTL_SECONDS} seconds"
             )));
         }
 
@@ -862,4 +869,26 @@ fn apply_env_overrides(settings: &mut Settings) -> Result<(), AppError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_security_enforces_permission_cache_ttl_upper_bound() {
+        let mut settings = Settings::default();
+        settings.app.permission_cache_ttl_seconds = MAX_PERMISSION_CACHE_TTL_SECONDS;
+        assert!(settings.validate_security().is_ok());
+
+        settings.app.permission_cache_ttl_seconds = MAX_PERMISSION_CACHE_TTL_SECONDS + 1;
+        let result = settings.validate_security();
+        assert!(result.is_err());
+        if let Err(err) = result {
+            assert!(
+                err.to_string().contains("PERMISSION_CACHE_TTL_SECONDS"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 }

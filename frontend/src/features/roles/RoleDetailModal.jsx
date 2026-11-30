@@ -41,6 +41,9 @@ const RoleDetailModal = ({ roleId, onClose }) => {
 
     return () => {
       active = false;
+      setState((prev) =>
+        prev.loadedId !== null ? { loadedId: null, role: null, users: [], error: null } : prev
+      );
     };
   }, [roleId, canReadUsers]);
 

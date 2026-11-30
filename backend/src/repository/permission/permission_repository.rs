@@ -5,7 +5,9 @@ use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    options::{CountOptions, FindOneAndUpdateOptions, FindOptions, ReturnDocument},
+    options::{
+        AggregateOptions, CountOptions, FindOneAndUpdateOptions, FindOptions, ReturnDocument,
+    },
 };
 
 use crate::{
@@ -33,7 +35,6 @@ pub trait PermissionRepository: Send + Sync {
     async fn find_by_name(&self, name: &str) -> Result<Option<Permission>, AppError>;
     async fn find_all(&self, filter: &PermissionFilter)
     -> Result<(Vec<Permission>, u64), AppError>;
-    async fn update(&self, permission: &Permission) -> Result<Permission, AppError>;
     async fn update_fields(
         &self,
         id: ObjectId,
@@ -140,20 +141,6 @@ impl PermissionRepository for MongoPermissionRepository {
         Ok((items, total))
     }
 
-    async fn update(&self, permission: &Permission) -> Result<Permission, AppError> {
-        let res = self
-            .collection
-            .replace_one(doc! { "_id": permission.id }, permission)
-            .await?;
-        if res.matched_count == 0 {
-            return Err(AppError::not_found(
-                "PERMISSION_NOT_FOUND",
-                "Permission not found",
-            ));
-        }
-        Ok(permission.clone())
-    }
-
     async fn update_fields(
         &self,
         id: ObjectId,
@@ -194,13 +181,24 @@ impl PermissionRepository for MongoPermissionRepository {
     }
 
     async fn count_all(&self) -> Result<u64, AppError> {
-        Ok(self.collection.count_documents(doc! {}).await?)
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        Ok(self
+            .collection
+            .count_documents(doc! {})
+            .with_options(opts)
+            .await?)
     }
 
     async fn count_by_system(&self, is_system: bool) -> Result<u64, AppError> {
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         Ok(self
             .collection
             .count_documents(doc! { "is_system": is_system })
+            .with_options(opts)
             .await?)
     }
 
@@ -210,7 +208,14 @@ impl PermissionRepository for MongoPermissionRepository {
             doc! { "$sort": { "count": -1, "_id": 1 } },
             doc! { "$limit": 25 },
         ];
-        let cursor = self.collection.aggregate(pipeline).await?;
+        let opts = AggregateOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        let cursor = self
+            .collection
+            .aggregate(pipeline)
+            .with_options(opts)
+            .await?;
         let docs: Vec<Document> = cursor.try_collect().await?;
         let mut results = Vec::with_capacity(docs.len());
         for d in docs {

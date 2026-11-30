@@ -113,19 +113,25 @@ const UsersPage = () => {
 
   useEffect(() => {
     if (!hasPermission('roles.read')) return;
-    let active = true;
-    fetchAllPages((catalogPage) => roleService.list({ page: catalogPage, page_size: 100 }))
+    const controller = new AbortController();
+    fetchAllPages(
+      (catalogPage, signal) =>
+        roleService.list({ page: catalogPage, page_size: 100 }, signal ? { signal } : undefined),
+      { signal: controller.signal }
+    )
       .then((items) => {
-        if (active) {
+        if (!controller.signal.aborted) {
           setRoles(items);
           setCatalogError(null);
         }
       })
       .catch((err) => {
-        if (active) setCatalogError(extractApiError(err, 'Failed to load roles catalog'));
+        if (!controller.signal.aborted && err?.code !== 'ERR_CANCELED') {
+          setCatalogError(extractApiError(err, 'Failed to load roles catalog'));
+        }
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [hasPermission]);
 

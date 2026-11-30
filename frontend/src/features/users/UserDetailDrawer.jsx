@@ -57,6 +57,11 @@ const UserDetailDrawer = ({ userId, onClose }) => {
 
     return () => {
       active = false;
+      setState((prev) =>
+        prev.loadedId !== null
+          ? { loadedId: null, user: null, perms: [], orgs: [], error: null }
+          : prev
+      );
     };
   }, [userId, canReadOrgs]);
 

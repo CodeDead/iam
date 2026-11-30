@@ -5,6 +5,7 @@ import {
   broadcastAuthLoggedOut,
   clearAuthTokens,
   getCsrfToken,
+  isTransientRefreshError,
   setSessionCallbacks,
 } from '../services/api';
 import { AuthContext } from './contextInstances';
@@ -12,8 +13,10 @@ import { AuthContext } from './contextInstances';
 const DISMISSED_REUSE_ALERT_PREFIX = 'codedead_iam_dismissed_token_reuse_alert';
 
 function clearStoredUiAlerts() {
-  for (const storage of [window.sessionStorage, window.localStorage]) {
+  for (const storageName of ['sessionStorage', 'localStorage']) {
     try {
+      const storage = window[storageName];
+      if (!storage) continue;
       for (let i = storage.length - 1; i >= 0; i -= 1) {
         const key = storage.key(i);
         if (key && key.startsWith(DISMISSED_REUSE_ALERT_PREFIX)) {
@@ -29,7 +32,9 @@ function clearStoredUiAlerts() {
 const AuthProvider = ({ children, initialSession = null, skipRestore = false }) => {
   const [user, setUser] = useState(initialSession?.user || null);
   const [permissions, setPermissions] = useState(initialSession?.permissions || []);
-  const shouldRestoreOnMount = !initialSession && !skipRestore && Boolean(getCsrfToken());
+  const [shouldRestoreOnMount] = useState(
+    () => !initialSession && !skipRestore && Boolean(getCsrfToken())
+  );
   const [isLoading, setIsLoading] = useState(shouldRestoreOnMount);
   const [wasLoggedOut, setWasLoggedOut] = useState(false);
   const prevUserIdRef = useRef(initialSession?.user?.id || null);
@@ -84,8 +89,12 @@ const AuthProvider = ({ children, initialSession = null, skipRestore = false }) 
         if (!cancelled && sessionGenerationRef.current === startGeneration) {
           applySession(refreshed);
         }
-      } catch {
-        if (!cancelled && sessionGenerationRef.current === startGeneration) {
+      } catch (err) {
+        if (
+          !cancelled &&
+          sessionGenerationRef.current === startGeneration &&
+          !isTransientRefreshError(err)
+        ) {
           clearSession();
         }
       } finally {

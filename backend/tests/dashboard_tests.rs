@@ -255,3 +255,69 @@ async fn dashboard_roles_distribution_omits_user_counts_without_users_read_permi
     assert!(data.get("permissions").is_none());
     assert!(data.get("audit").is_none());
 }
+
+#[actix_web::test]
+async fn dashboard_populates_latest_token_reuse_at_for_events_between_24h_and_7d() {
+    use auth_backend::repository::audit::dao::audit_log::AuditLog;
+    use chrono::Duration;
+    use mongodb::bson::{DateTime as BsonDateTime, oid::ObjectId};
+
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    // Seed a refresh-token reuse alert from 2 days ago (outside 24h window, inside 7d window)
+    let two_days_ago = chrono::Utc::now() - Duration::days(2);
+    state
+        .audit_repo
+        .create(&AuditLog {
+            id: ObjectId::new(),
+            action: "auth.refresh_token_reused".to_string(),
+            resource_type: "session".to_string(),
+            resource_id: None,
+            resource_name: None,
+            actor_id: None,
+            actor_email: Some("victim@test.local".to_string()),
+            summary: "Refresh token reuse detected".to_string(),
+            details: None,
+            created_at: BsonDateTime::from_millis(two_days_ago.timestamp_millis()),
+        })
+        .await
+        .unwrap();
+
+    let login_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let sa_token = test::read_body_json::<Value, _>(login_resp).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let dash_resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/dashboard/stats")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(dash_resp.status(), StatusCode::OK);
+    let body: Value = test::read_body_json(dash_resp).await;
+    let audit = &body["data"]["audit"];
+    assert_eq!(audit["token_reuse_alerts_last_24h"], 0);
+    assert_eq!(audit["token_reuse_alerts_last_7d"], 1);
+    assert!(
+        audit["latest_token_reuse_at"].is_string(),
+        "latest_token_reuse_at should be populated when token_reuse_alerts_last_7d > 0"
+    );
+}

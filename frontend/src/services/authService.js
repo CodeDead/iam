@@ -1,6 +1,7 @@
 import {
   apiClient,
   broadcastAuthRefreshed,
+  coordinateAuthEstablishment,
   coordinateLogout,
   establishAuthSession,
   performTokenRefresh,
@@ -8,23 +9,27 @@ import {
 
 export const authService = {
   async register(payload) {
-    const response = await apiClient.post('/auth/register', payload);
-    const data = response.data.data;
-    if (data?.access_token) {
-      establishAuthSession({ accessToken: data.access_token, csrfToken: data.csrf_token });
-      broadcastAuthRefreshed(data);
-    }
-    return data;
+    return coordinateAuthEstablishment(async () => {
+      const response = await apiClient.post('/auth/register', payload);
+      const data = response.data.data;
+      if (data?.access_token) {
+        establishAuthSession({ accessToken: data.access_token, csrfToken: data.csrf_token });
+        broadcastAuthRefreshed(data, { established: true });
+      }
+      return data;
+    });
   },
 
   async login(payload) {
-    const response = await apiClient.post('/auth/login', payload);
-    const data = response.data.data;
-    if (data?.access_token) {
-      establishAuthSession({ accessToken: data.access_token, csrfToken: data.csrf_token });
-      broadcastAuthRefreshed(data);
-    }
-    return data;
+    return coordinateAuthEstablishment(async () => {
+      const response = await apiClient.post('/auth/login', payload);
+      const data = response.data.data;
+      if (data?.access_token) {
+        establishAuthSession({ accessToken: data.access_token, csrfToken: data.csrf_token });
+        broadcastAuthRefreshed(data, { established: true });
+      }
+      return data;
+    });
   },
 
   async refresh() {

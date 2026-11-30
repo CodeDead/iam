@@ -1,16 +1,16 @@
 import { apiClient } from './api';
 
 export const permissionService = {
-  async list(params = {}) {
+  async list(params = {}, config = undefined) {
     const cleanParams = Object.fromEntries(
       Object.entries(params).filter(([, v]) => v !== '' && v !== null && v !== undefined)
     );
-    const response = await apiClient.get('/permissions', { params: cleanParams });
+    const response = await apiClient.get('/permissions', { ...config, params: cleanParams });
     return response.data.data;
   },
 
   async getById(id) {
-    const response = await apiClient.get(`/permissions/${id}`);
+    const response = await apiClient.get(`/permissions/${encodeURIComponent(id)}`);
     return response.data.data;
   },
 
@@ -20,16 +20,16 @@ export const permissionService = {
   },
 
   async update(id, payload) {
-    const response = await apiClient.put(`/permissions/${id}`, payload);
+    const response = await apiClient.put(`/permissions/${encodeURIComponent(id)}`, payload);
     return response.data.data;
   },
 
   async remove(id) {
-    await apiClient.delete(`/permissions/${id}`);
+    await apiClient.delete(`/permissions/${encodeURIComponent(id)}`);
   },
 
   async getAssociatedRoles(id) {
-    const response = await apiClient.get(`/permissions/${id}/roles`);
+    const response = await apiClient.get(`/permissions/${encodeURIComponent(id)}/roles`);
     return response.data.data;
   },
 };

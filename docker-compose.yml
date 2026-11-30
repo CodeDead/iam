@@ -1,3 +1,6 @@
+# LOCAL DEVELOPMENT ONLY — DO NOT USE IN PRODUCTION OR ON SHARED HOSTS.
+# MongoDB runs without authentication, cookies are non-Secure, and BOOTSTRAP_SUPER_ADMIN_PASSWORD
+# falls back to a known dev password. For production, use deploy/swarm-stack.yml.
 services:
   mongodb:
     image: mongo:9

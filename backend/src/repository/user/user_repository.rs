@@ -5,7 +5,9 @@ use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{Bson, DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    options::{CountOptions, FindOneAndUpdateOptions, FindOptions, ReturnDocument},
+    options::{
+        AggregateOptions, CountOptions, FindOneAndUpdateOptions, FindOptions, ReturnDocument,
+    },
 };
 
 use crate::{
@@ -52,6 +54,7 @@ pub trait UserRepository: Send + Sync {
     async fn update_profile_fields(
         &self,
         id: ObjectId,
+        expected_token_version: Option<u64>,
         first_name: Option<String>,
         last_name: Option<String>,
         email: Option<String>,
@@ -106,11 +109,17 @@ pub trait UserRepository: Send + Sync {
     async fn update_password(
         &self,
         id: ObjectId,
+        expected_token_version: u64,
         password_hash: &str,
         now: BsonDateTime,
     ) -> Result<bool, AppError>;
     async fn delete(&self, id: ObjectId) -> Result<bool, AppError>;
-    async fn delete_if_active(&self, id: ObjectId) -> Result<bool, AppError>;
+    async fn delete_if_active(
+        &self,
+        id: ObjectId,
+        expected_token_version: u64,
+        now: BsonDateTime,
+    ) -> Result<bool, AppError>;
     async fn remove_role_from_all_users(
         &self,
         role_id: ObjectId,
@@ -219,6 +228,7 @@ impl UserRepository for MongoUserRepository {
     async fn update_profile_fields(
         &self,
         id: ObjectId,
+        expected_token_version: Option<u64>,
         first_name: Option<String>,
         last_name: Option<String>,
         email: Option<String>,
@@ -252,15 +262,18 @@ impl UserRepository for MongoUserRepository {
             update_doc.insert("$inc", doc! { "token_version": 1_i64 });
         }
 
+        let filter = if let Some(expected_tv) = expected_token_version {
+            active_unlocked_version_filter(id, expected_tv, now)
+        } else {
+            doc! { "_id": id, "status": AccountStatus::Active.as_str() }
+        };
+
         let options = FindOneAndUpdateOptions::builder()
             .return_document(ReturnDocument::After)
             .build();
         let updated = self
             .collection
-            .find_one_and_update(
-                doc! { "_id": id, "status": AccountStatus::Active.as_str() },
-                update_doc,
-            )
+            .find_one_and_update(filter, update_doc)
             .with_options(options)
             .await?;
         Ok(updated)
@@ -521,13 +534,15 @@ impl UserRepository for MongoUserRepository {
     async fn update_password(
         &self,
         id: ObjectId,
+        expected_token_version: u64,
         password_hash: &str,
         now: BsonDateTime,
     ) -> Result<bool, AppError> {
+        let filter = active_unlocked_version_filter(id, expected_token_version, now);
         let res = self
             .collection
             .update_one(
-                doc! { "_id": id, "status": AccountStatus::Active.as_str() },
+                filter,
                 doc! {
                     "$set": {
                         "password_hash": password_hash,
@@ -547,11 +562,14 @@ impl UserRepository for MongoUserRepository {
         Ok(res.deleted_count > 0)
     }
 
-    async fn delete_if_active(&self, id: ObjectId) -> Result<bool, AppError> {
-        let res = self
-            .collection
-            .delete_one(doc! { "_id": id, "status": AccountStatus::Active.as_str() })
-            .await?;
+    async fn delete_if_active(
+        &self,
+        id: ObjectId,
+        expected_token_version: u64,
+        now: BsonDateTime,
+    ) -> Result<bool, AppError> {
+        let filter = active_unlocked_version_filter(id, expected_token_version, now);
+        let res = self.collection.delete_one(filter).await?;
         Ok(res.deleted_count > 0)
     }
 
@@ -628,7 +646,14 @@ impl UserRepository for MongoUserRepository {
             doc! { "$unwind": "$roles" },
             doc! { "$group": { "_id": "$roles", "count": { "$sum": 1 } } },
         ];
-        let cursor = self.collection.aggregate(pipeline).await?;
+        let opts = AggregateOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        let cursor = self
+            .collection
+            .aggregate(pipeline)
+            .with_options(opts)
+            .await?;
         let docs: Vec<Document> = cursor.try_collect().await?;
         let mut counts = HashMap::with_capacity(docs.len());
         for d in docs {
@@ -646,21 +671,76 @@ impl UserRepository for MongoUserRepository {
     }
 
     async fn count_all(&self) -> Result<u64, AppError> {
-        Ok(self.collection.count_documents(doc! {}).await?)
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        Ok(self
+            .collection
+            .count_documents(doc! {})
+            .with_options(opts)
+            .await?)
     }
 
     async fn count_by_status(&self, status: AccountStatus) -> Result<u64, AppError> {
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         Ok(self
             .collection
             .count_documents(doc! { "status": status.as_str() })
+            .with_options(opts)
             .await?)
     }
 
     async fn count_created_since(&self, since: BsonDateTime) -> Result<u64, AppError> {
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         Ok(self
             .collection
             .count_documents(doc! { "created_at": { "$gte": since } })
+            .with_options(opts)
             .await?)
+    }
+}
+
+fn active_unlocked_version_filter(
+    id: ObjectId,
+    expected_token_version: u64,
+    now: BsonDateTime,
+) -> Document {
+    let expected_tv_i64 = i64::try_from(expected_token_version).unwrap_or(i64::MAX);
+    if expected_token_version == 0 {
+        doc! {
+            "_id": id,
+            "status": AccountStatus::Active.as_str(),
+            "$and": [
+                {
+                    "$or": [
+                        { "token_version": 0_i64 },
+                        { "token_version": { "$exists": false } },
+                    ]
+                },
+                {
+                    "$or": [
+                        { "locked_until": null },
+                        { "locked_until": { "$exists": false } },
+                        { "locked_until": { "$lte": now } },
+                    ]
+                },
+            ],
+        }
+    } else {
+        doc! {
+            "_id": id,
+            "status": AccountStatus::Active.as_str(),
+            "token_version": expected_tv_i64,
+            "$or": [
+                { "locked_until": null },
+                { "locked_until": { "$exists": false } },
+                { "locked_until": { "$lte": now } },
+            ],
+        }
     }
 }
 

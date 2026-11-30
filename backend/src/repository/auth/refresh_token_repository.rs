@@ -1,10 +1,12 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use mongodb::{
     Client, Collection, Database,
-    bson::{DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    error::ErrorKind,
-    options::{FindOptions, UpdateOptions},
+    bson::{Bson, DateTime as BsonDateTime, Document, doc, oid::ObjectId},
+    error::{ErrorKind, TRANSIENT_TRANSACTION_ERROR},
+    options::{CountOptions, FindOptions, UpdateOptions},
 };
 use tracing::warn;
 
@@ -169,7 +171,33 @@ impl RefreshTokenRepository for MongoRefreshTokenRepository {
             return Ok(false);
         }
 
-        self.collection.insert_one(new_token).await?;
+        if let Err(err) = self.collection.insert_one(new_token).await {
+            // Best-effort compensating rollback so a transient insert failure on standalone
+            // MongoDB does not leave old_token_hash marked as replaced (which would trigger
+            // false-positive token-reuse remediation on retry).
+            if let Err(rollback_err) = self
+                .collection
+                .update_one(
+                    doc! {
+                        "token_hash": old_token_hash,
+                        "replaced_by_hash": &new_token.token_hash,
+                    },
+                    doc! {
+                        "$set": {
+                            "revoked_at": Bson::Null,
+                            "replaced_by_hash": Bson::Null,
+                        }
+                    },
+                )
+                .await
+            {
+                warn!(
+                    error = %rollback_err,
+                    "Compensating refresh-token rollback failed after non-transactional insert error"
+                );
+            }
+            return Err(err.into());
+        }
         Ok(true)
     }
 
@@ -212,19 +240,23 @@ impl RefreshTokenRepository for MongoRefreshTokenRepository {
         let options = FindOptions::builder()
             .sort(doc! { "revoked_at": -1, "_id": -1 })
             .skip(skip)
+            .limit(1_000)
+            .projection(doc! { "_id": 1 })
+            .max_time(Duration::from_secs(10))
             .build();
 
         let cursor = self
             .collection
+            .clone_with_type::<Document>()
             .find(doc! { "family_id": family_id, "revoked_at": { "$ne": null } })
             .with_options(options)
             .await?;
 
         let stale_ids: Vec<ObjectId> = cursor
-            .try_collect::<Vec<RefreshToken>>()
+            .try_collect::<Vec<Document>>()
             .await?
             .into_iter()
-            .map(|t| t.id)
+            .filter_map(|doc| doc.get_object_id("_id").ok())
             .collect();
 
         if !stale_ids.is_empty() {
@@ -258,17 +290,24 @@ impl RefreshTokenRepository for MongoRefreshTokenRepository {
 
     async fn count_active_all(&self) -> Result<u64, AppError> {
         let now = BsonDateTime::now();
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         Ok(self
             .collection
             .count_documents(doc! {
                 "revoked_at": null,
                 "expires_at": { "$gt": now }
             })
+            .with_options(opts)
             .await?)
     }
 
     async fn count_active_for_user(&self, user_id: ObjectId) -> Result<u64, AppError> {
         let now = BsonDateTime::now();
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         Ok(self
             .collection
             .count_documents(doc! {
@@ -276,6 +315,7 @@ impl RefreshTokenRepository for MongoRefreshTokenRepository {
                 "revoked_at": null,
                 "expires_at": { "$gt": now }
             })
+            .with_options(opts)
             .await?)
     }
 
@@ -325,4 +365,5 @@ impl RefreshTokenRepository for MongoRefreshTokenRepository {
 
 fn is_write_conflict(err: &mongodb::error::Error) -> bool {
     matches!(*err.kind, ErrorKind::Command(ref cmd) if cmd.code == 112)
+        || err.contains_label(TRANSIENT_TRANSACTION_ERROR)
 }

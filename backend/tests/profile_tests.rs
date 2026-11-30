@@ -550,3 +550,86 @@ async fn profile_password_endpoints_enforce_temporary_account_lockout_and_revoke
     .await;
     assert_eq!(me_b_after.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[actix_web::test]
+async fn stale_token_version_guards_reject_concurrent_password_and_delete_mutations() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Guard",
+                "last_name": "Check",
+                "email": "guard-check@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    let user = state
+        .user_repo
+        .find_by_email("guard-check@test.local")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let now = mongodb::bson::DateTime::now();
+
+    // Stale expected_token_version must reject password update and account deletion
+    let stale_pw = state
+        .user_repo
+        .update_password(
+            user.id,
+            user.token_version + 1,
+            "$argon2id$v=19$m=19456,t=2,p=1$fake$hash",
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(!stale_pw);
+
+    let stale_del = state
+        .user_repo
+        .delete_if_active(user.id, user.token_version + 1, now)
+        .await
+        .unwrap();
+    assert!(!stale_del);
+
+    // Matching expected_token_version succeeds and bumps token_version
+    let ok_pw = state
+        .user_repo
+        .update_password(
+            user.id,
+            user.token_version,
+            "$argon2id$v=19$m=19456,t=2,p=1$fake$hash",
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(ok_pw);
+
+    // Prior token_version is now stale for delete_if_active, while new version succeeds
+    assert!(
+        !state
+            .user_repo
+            .delete_if_active(user.id, user.token_version, now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        state
+            .user_repo
+            .delete_if_active(user.id, user.token_version + 1, now)
+            .await
+            .unwrap()
+    );
+}

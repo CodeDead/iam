@@ -8,12 +8,9 @@ use crate::{
     database::mongodb::bson_dt_to_chrono,
     middleware::AuthenticatedUser,
     repository::{
-        audit::audit_log_repository::{AuditLogFilter, AuditLogRepository},
+        audit::audit_log_repository::AuditLogRepository,
         auth::refresh_token_repository::RefreshTokenRepository,
-        organisation::{
-            dao::organisation::OrganisationMemberStatus,
-            organisation_repository::OrganisationRepository,
-        },
+        organisation::organisation_repository::OrganisationRepository,
         permission::permission_repository::PermissionRepository,
         role::role_repository::{RoleFilter, RoleRepository},
         user::{dao::user::AccountStatus, user_repository::UserRepository},
@@ -250,19 +247,11 @@ impl DashboardService {
             )?;
             let largest_organisations = largest_docs
                 .into_iter()
-                .map(|org| {
-                    let member_count = org.members.len() as u64;
-                    let active_member_count = org
-                        .members
-                        .iter()
-                        .filter(|m| m.status == OrganisationMemberStatus::Active)
-                        .count() as u64;
-                    OrganisationSizeItem {
-                        id: org.id.to_hex(),
-                        name: org.name,
-                        member_count,
-                        active_member_count,
-                    }
+                .map(|org| OrganisationSizeItem {
+                    id: org.id.to_hex(),
+                    name: org.name,
+                    member_count: org.member_count,
+                    active_member_count: org.active_member_count,
                 })
                 .collect();
 
@@ -288,12 +277,6 @@ impl DashboardService {
                 .map(|dt| BsonDateTime::from_millis(dt.and_utc().timestamp_millis()))
                 .unwrap_or(since_7d);
 
-            let recent_audit_filter = AuditLogFilter {
-                skip: 0,
-                limit: MAX_RECENT_AUDIT_EVENTS,
-                sort_order: Some(SortOrder::Desc),
-                ..Default::default()
-            };
             let (
                 total,
                 events_last_24h,
@@ -303,7 +286,7 @@ impl DashboardService {
                 token_reuse_alerts_last_7d,
                 raw_buckets,
                 raw_by_resource_type,
-                (recent_docs, _),
+                recent_docs,
             ) = tokio::try_join!(
                 self.audit_repo.count_all(),
                 self.audit_repo.count_since(since_24h),
@@ -316,22 +299,13 @@ impl DashboardService {
                     .count_action_since("auth.refresh_token_reused", since_7d),
                 self.audit_repo.aggregate_daily_activity(series_since),
                 self.audit_repo.count_by_resource_type_since(since_7d),
-                self.audit_repo.find_all(&recent_audit_filter),
+                self.audit_repo.find_recent(MAX_RECENT_AUDIT_EVENTS),
             )?;
 
-            let latest_token_reuse_at = if token_reuse_alerts_last_24h > 0 {
-                let (latest, _) = self
-                    .audit_repo
-                    .find_all(&AuditLogFilter {
-                        action: Some("auth.refresh_token_reused".to_string()),
-                        skip: 0,
-                        limit: 1,
-                        sort_order: Some(SortOrder::Desc),
-                        ..Default::default()
-                    })
-                    .await?;
-                latest
-                    .first()
+            let latest_token_reuse_at = if token_reuse_alerts_last_7d > 0 {
+                self.audit_repo
+                    .find_latest_by_action("auth.refresh_token_reused")
+                    .await?
                     .map(|entry| bson_dt_to_chrono(entry.created_at))
             } else {
                 None

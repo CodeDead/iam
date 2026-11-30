@@ -7,7 +7,10 @@ use zeroize::Zeroize;
 use crate::{
     common::errors::AppError,
     config::Settings,
-    database::{mongodb::MongoDb, seed::seed_system_rbac},
+    database::{
+        mongodb::{DistributedMutex, MongoDb},
+        seed::seed_system_rbac,
+    },
     middleware::{PermissionCache, ProxyTrustConfig, RateLimitMiddleware},
     repository::{
         audit::audit_log_repository::{AuditLogRepository, MongoAuditLogRepository},
@@ -104,7 +107,10 @@ impl AppState {
             audit_service.clone(),
         );
 
-        let super_admin_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let super_admin_lock = match mongodb.as_ref() {
+            Some(db) => DistributedMutex::with_mongodb("super_admin_mutation", &db.database),
+            None => DistributedMutex::in_process("super_admin_mutation"),
+        };
 
         let user_service = UserService::new(
             Arc::clone(&user_repo),
@@ -116,7 +122,7 @@ impl AppState {
             audit_service.clone(),
             settings.app.require_email_verification,
         )
-        .with_super_admin_lock(Arc::clone(&super_admin_lock));
+        .with_super_admin_lock(super_admin_lock.clone());
 
         let role_service = RoleService::new(
             Arc::clone(&role_repo),

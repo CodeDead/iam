@@ -10,7 +10,7 @@ export const userService = {
   },
 
   async getById(id) {
-    const response = await apiClient.get(`/users/${id}`);
+    const response = await apiClient.get(`/users/${encodeURIComponent(id)}`);
     return response.data.data;
   },
 
@@ -20,36 +20,38 @@ export const userService = {
   },
 
   async update(id, payload) {
-    const response = await apiClient.put(`/users/${id}`, payload);
+    const response = await apiClient.put(`/users/${encodeURIComponent(id)}`, payload);
     return response.data.data;
   },
 
   async updateStatus(id, status) {
-    const response = await apiClient.patch(`/users/${id}/status`, { status });
+    const response = await apiClient.patch(`/users/${encodeURIComponent(id)}/status`, { status });
     return response.data.data;
   },
 
   async remove(id) {
-    await apiClient.delete(`/users/${id}`);
+    await apiClient.delete(`/users/${encodeURIComponent(id)}`);
   },
 
   async getRoles(id) {
-    const response = await apiClient.get(`/users/${id}/roles`);
+    const response = await apiClient.get(`/users/${encodeURIComponent(id)}/roles`);
     return response.data.data;
   },
 
   async updateRoles(id, roleIds) {
-    const response = await apiClient.put(`/users/${id}/roles`, { role_ids: roleIds });
+    const response = await apiClient.put(`/users/${encodeURIComponent(id)}/roles`, {
+      role_ids: roleIds,
+    });
     return response.data.data;
   },
 
   async getEffectivePermissions(id) {
-    const response = await apiClient.get(`/users/${id}/permissions`);
+    const response = await apiClient.get(`/users/${encodeURIComponent(id)}/permissions`);
     return response.data.data;
   },
 
   async getOrganisations(id) {
-    const response = await apiClient.get(`/users/${id}/organisations`);
+    const response = await apiClient.get(`/users/${encodeURIComponent(id)}/organisations`);
     return response.data.data;
   },
 };

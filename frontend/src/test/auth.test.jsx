@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import RouteErrorBoundary from '../components/common/RouteErrorBoundary';
 import AppRoutes from '../routes/AppRoutes';
+import { clearAuthTokens, setAuthTokens } from '../services/api';
 import { authService } from '../services/authService';
 import { dashboardService } from '../services/dashboardService';
 import { roleService } from '../services/roleService';
@@ -358,6 +359,44 @@ describe('Authentication, Registration, Logout & Route Protection', () => {
       expect(await screen.findByText('Recovered Route Content')).toBeInTheDocument();
     } finally {
       consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it('does not trigger a spurious mount-restore refresh after login sets CSRF token', async () => {
+    const user = userEvent.setup();
+    clearAuthTokens();
+    authService.login.mockImplementation(async () => {
+      setAuthTokens({ accessToken: 'fresh-access', csrfToken: 'fresh-csrf' });
+      return {
+        access_token: 'fresh-access',
+        csrf_token: 'fresh-csrf',
+        user: {
+          id: '10',
+          first_name: 'Nora',
+          last_name: 'User',
+          email: 'nora@example.com',
+          status: 'active',
+          roles: [{ id: 'r4', name: 'User' }],
+        },
+        permissions: ['profile.read'],
+      };
+    });
+
+    try {
+      renderWithProviders(<AppRoutes />, {
+        initialEntries: ['/login'],
+        initialSession: null,
+        skipRestore: false,
+      });
+
+      await user.type(await screen.findByLabelText(/email address/i), 'nora@example.com');
+      await user.type(screen.getByLabelText(/^password/i), 'StrongPass123!');
+      await user.click(screen.getByRole('button', { name: /sign in/i }));
+
+      expect(await screen.findByText(/welcome, nora user/i)).toBeInTheDocument();
+      expect(authService.refresh).not.toHaveBeenCalled();
+    } finally {
+      clearAuthTokens();
     }
   });
 });

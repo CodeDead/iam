@@ -49,7 +49,7 @@ impl AuthenticatedUser {
         } else {
             Err(AppError::forbidden(
                 "INSUFFICIENT_PERMISSIONS",
-                format!("Missing required permission: {permission}"),
+                "You do not have permission to perform this operation",
             ))
         }
     }
