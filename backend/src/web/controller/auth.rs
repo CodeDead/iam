@@ -87,8 +87,9 @@ impl FromRequest for OptionalRefreshBody {
                 })?
                 .into_inner();
 
-            if let Some(ref token) = parsed.refresh_token
-                && token.len() > MAX_REFRESH_TOKEN_LEN
+            let token = parsed.refresh_token.filter(|t| !t.trim().is_empty());
+            if let Some(ref raw) = token
+                && raw.len() > MAX_REFRESH_TOKEN_LEN
             {
                 return Err(AppError::bad_request(
                     "INVALID_JSON_PAYLOAD",
@@ -96,7 +97,7 @@ impl FromRequest for OptionalRefreshBody {
                 ));
             }
 
-            Ok(Self(parsed.refresh_token))
+            Ok(Self(token))
         })
     }
 }
@@ -215,7 +216,8 @@ pub async fn login(
     path = "/api/v1/auth/refresh",
     tag = "Authentication",
     params(
-        ("X-CSRF-Token" = Option<String>, Header, description = "Double-submit CSRF token matching the csrf_token cookie (required when refreshing via HttpOnly refresh_token cookie)")
+        ("X-CSRF-Token" = Option<String>, Header, description = "Double-submit CSRF token matching the csrf_token cookie (required when refreshing via HttpOnly refresh_token cookie)"),
+        ("X-Auth-Transport" = Option<String>, Header, description = "Optional refresh token transport validation header ('cookie' or 'body'); must match the token's original transport")
     ),
     request_body(
         content = Option<RefreshTokenRequest>,
@@ -225,7 +227,8 @@ pub async fn login(
         (status = 200, description = "Access token refreshed", body = ApiResponse<AuthTokenResponse>),
         (status = 400, description = "Ambiguous refresh token, mismatched transport, or invalid JSON payload", body = ErrorResponse),
         (status = 401, description = "Refresh token missing, invalid, expired, or reused", body = ErrorResponse),
-        (status = 403, description = "CSRF validation failed, body transport disabled/forbidden, or account inactive", body = ErrorResponse)
+        (status = 403, description = "CSRF validation failed, body transport disabled/forbidden, or account inactive", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn refresh(
@@ -319,7 +322,8 @@ pub async fn refresh(
     path = "/api/v1/auth/logout",
     tag = "Authentication",
     params(
-        ("X-CSRF-Token" = Option<String>, Header, description = "Double-submit CSRF token required when the HttpOnly refresh_token cookie is present")
+        ("X-CSRF-Token" = Option<String>, Header, description = "Double-submit CSRF token required when the HttpOnly refresh_token cookie is present"),
+        ("X-Auth-Transport" = Option<String>, Header, description = "Optional refresh token transport validation header ('cookie' or 'body'); must match the token's original transport")
     ),
     request_body(
         content = Option<RefreshTokenRequest>,
@@ -328,7 +332,8 @@ pub async fn refresh(
     responses(
         (status = 200, description = "Signed out successfully", body = ApiResponse<EmptyData>),
         (status = 400, description = "Ambiguous refresh token, mismatched transport, or invalid JSON payload", body = ErrorResponse),
-        (status = 403, description = "CSRF validation failed or browser origin forbidden", body = ErrorResponse)
+        (status = 403, description = "CSRF validation failed or browser origin forbidden", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn logout(

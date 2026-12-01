@@ -10,6 +10,8 @@ pub struct Permission {
     pub resource: String,
     pub action: String,
     pub is_system: bool,
+    #[serde(default)]
+    pub version: u64,
     pub created_at: BsonDateTime,
     pub updated_at: BsonDateTime,
 }

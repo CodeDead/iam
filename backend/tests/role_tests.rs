@@ -465,3 +465,84 @@ async fn duplicate_role_names_are_rejected_case_insensitively_and_403_hides_perm
         "403 error message must not leak internal permission name: {msg}"
     );
 }
+
+#[actix_web::test]
+async fn custom_role_allows_case_only_rename_and_lists_ascending_by_default() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let sa_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(json!({
+                "email": "superadmin@test.local",
+                "password": "SuperAdmin123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    let sa_token = test::read_body_json::<Value, _>(sa_resp).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let created = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "content editor",
+                "description": "Edits content",
+                "permission_ids": []
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let role_id = test::read_body_json::<Value, _>(created).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Case-only rename of the same role must succeed (must not self-conflict under case-insensitive lookup).
+    let renamed = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/roles/{role_id}"))
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "name": "Content Editor"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let renamed_body: Value = test::read_body_json(renamed).await;
+    assert_eq!(renamed_body["data"]["name"], "Content Editor");
+
+    // Default role listing sorts ascending (A -> Z) by name.
+    let listed = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/roles")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let list_body: Value = test::read_body_json(listed).await;
+    let names: Vec<String> = list_body["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().to_string())
+        .collect();
+    let mut expected = names.clone();
+    expected.sort();
+    assert_eq!(names, expected);
+}

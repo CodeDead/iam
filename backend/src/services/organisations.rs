@@ -447,12 +447,8 @@ impl OrganisationService {
             ));
         }
 
-        if trimmed_name.to_lowercase() != org.name.to_lowercase()
-            && self
-                .organisation_repo
-                .find_by_name(&trimmed_name)
-                .await?
-                .is_some()
+        if let Some(existing) = self.organisation_repo.find_by_name(&trimmed_name).await?
+            && existing.id != org.id
         {
             return Err(AppError::conflict(
                 "ORGANISATION_ALREADY_EXISTS",
@@ -889,6 +885,22 @@ impl OrganisationService {
                     )]),
                 ));
             }
+            // Enforce the self-service ownership quota on self-service promotions so accounts
+            // cannot bypass MAX_SELF_SERVICE_OWNED_ORGANISATIONS by transferring ownership.
+            if !has_global_manage {
+                let target_owned_count = self
+                    .organisation_repo
+                    .count_active_owned_by_user(target_uid)
+                    .await? as usize;
+                if target_owned_count >= MAX_SELF_SERVICE_OWNED_ORGANISATIONS {
+                    return Err(AppError::conflict(
+                        "ORGANISATION_LIMIT_REACHED",
+                        format!(
+                            "Target user has reached the maximum of {MAX_SELF_SERVICE_OWNED_ORGANISATIONS} owned organisations"
+                        ),
+                    ));
+                }
+            }
         }
 
         if was_active_owner
@@ -905,6 +917,41 @@ impl OrganisationService {
         org.members[member_idx].role = next_role;
         org.updated_at = BsonDateTime::now();
         let updated = self.organisation_repo.update(&org).await?;
+
+        // Re-verify self-service ownership quota after write (with compensating rollback) so
+        // concurrent owner promotions across workers/replicas cannot exceed the limit.
+        if !has_global_manage && !was_active_owner && still_active_owner {
+            let owned_after = self
+                .organisation_repo
+                .count_active_owned_by_user(target_uid)
+                .await? as usize;
+            if owned_after > MAX_SELF_SERVICE_OWNED_ORGANISATIONS {
+                let mut rollback = updated.clone();
+                if let Some(m) = rollback
+                    .members
+                    .iter_mut()
+                    .find(|m| m.user_id == target_uid)
+                {
+                    m.status = previous_status;
+                    m.role = previous_role;
+                }
+                rollback.updated_at = BsonDateTime::now();
+                if let Err(rollback_err) = self.organisation_repo.update(&rollback).await {
+                    warn!(
+                        organisation_id = %updated.id,
+                        target_user_id = %target_uid,
+                        error = %rollback_err,
+                        "Compensating owner-promotion rollback failed after self-service quota breach"
+                    );
+                }
+                return Err(AppError::conflict(
+                    "ORGANISATION_LIMIT_REACHED",
+                    format!(
+                        "Target user has reached the maximum of {MAX_SELF_SERVICE_OWNED_ORGANISATIONS} owned organisations"
+                    ),
+                ));
+            }
+        }
         let user_map = self
             .load_member_users(std::slice::from_ref(&updated))
             .await?;
@@ -1090,12 +1137,63 @@ impl OrganisationService {
             ));
         }
 
+        let role = member.role;
+        if role == OrganisationMemberRole::Owner && !actor.has_permission("organisations.create") {
+            let owned_count = self
+                .organisation_repo
+                .count_active_owned_by_user(actor.user_id)
+                .await? as usize;
+            if owned_count >= MAX_SELF_SERVICE_OWNED_ORGANISATIONS {
+                return Err(AppError::conflict(
+                    "ORGANISATION_LIMIT_REACHED",
+                    format!(
+                        "You can own at most {MAX_SELF_SERVICE_OWNED_ORGANISATIONS} organisations"
+                    ),
+                ));
+            }
+        }
+
+        let previous_joined_at = member.joined_at;
         let now = BsonDateTime::now();
         member.status = OrganisationMemberStatus::Active;
         member.joined_at = now;
-        let role = member.role;
         org.updated_at = now;
         let updated = self.organisation_repo.update(&org).await?;
+
+        // Re-verify self-service ownership quota after write (with compensating rollback) so
+        // concurrent owner invitation acceptances cannot exceed the limit.
+        if role == OrganisationMemberRole::Owner && !actor.has_permission("organisations.create") {
+            let owned_after = self
+                .organisation_repo
+                .count_active_owned_by_user(actor.user_id)
+                .await? as usize;
+            if owned_after > MAX_SELF_SERVICE_OWNED_ORGANISATIONS {
+                let mut rollback = updated.clone();
+                if let Some(m) = rollback
+                    .members
+                    .iter_mut()
+                    .find(|m| m.user_id == actor.user_id)
+                {
+                    m.status = OrganisationMemberStatus::Invited;
+                    m.joined_at = previous_joined_at;
+                }
+                rollback.updated_at = BsonDateTime::now();
+                if let Err(rollback_err) = self.organisation_repo.update(&rollback).await {
+                    warn!(
+                        organisation_id = %updated.id,
+                        user_id = %actor.user_id,
+                        error = %rollback_err,
+                        "Compensating invitation-acceptance rollback failed after self-service quota breach"
+                    );
+                }
+                return Err(AppError::conflict(
+                    "ORGANISATION_LIMIT_REACHED",
+                    format!(
+                        "You can own at most {MAX_SELF_SERVICE_OWNED_ORGANISATIONS} organisations"
+                    ),
+                ));
+            }
+        }
 
         self.audit_service
             .record(
@@ -1255,6 +1353,33 @@ pub async fn validate_user_memberships_for_account_delete(
         .find_active_owned_by_user(target_user_id)
         .await?;
 
+    // Batch-load all co-owners across owned organisations to avoid N+1 database roundtrips.
+    let co_owner_ids: Vec<ObjectId> = orgs
+        .iter()
+        .flat_map(|org| org.members.iter())
+        .filter(|m| {
+            m.user_id != target_user_id
+                && m.role == OrganisationMemberRole::Owner
+                && m.status == OrganisationMemberStatus::Active
+        })
+        .map(|m| m.user_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let active_co_owner_ids: HashSet<ObjectId> = if co_owner_ids.is_empty() {
+        HashSet::new()
+    } else {
+        let mut active = HashSet::new();
+        for chunk in co_owner_ids.chunks(500) {
+            for user in user_repo.find_by_ids(chunk).await? {
+                if user.status == AccountStatus::Active {
+                    active.insert(user.id);
+                }
+            }
+        }
+        active
+    };
+
     let mut blocked_orgs: Vec<String> = Vec::new();
     for org in &orgs {
         let user_is_active_owner = org.members.iter().any(|m| {
@@ -1262,8 +1387,12 @@ pub async fn validate_user_memberships_for_account_delete(
                 && m.role == OrganisationMemberRole::Owner
                 && m.status == OrganisationMemberStatus::Active
         });
-        let has_other_active_owner =
-            has_other_active_account_owner(org, user_repo, target_user_id).await?;
+        let has_other_active_owner = org.members.iter().any(|m| {
+            m.user_id != target_user_id
+                && m.role == OrganisationMemberRole::Owner
+                && m.status == OrganisationMemberStatus::Active
+                && active_co_owner_ids.contains(&m.user_id)
+        });
         let has_other_active_member = org
             .members
             .iter()

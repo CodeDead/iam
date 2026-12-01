@@ -5,7 +5,7 @@ use futures_util::TryStreamExt;
 use mongodb::{
     Client, Collection, Database,
     bson::{Bson, DateTime as BsonDateTime, Document, doc, oid::ObjectId},
-    error::{ErrorKind, TRANSIENT_TRANSACTION_ERROR},
+    error::ErrorKind,
     options::{CountOptions, FindOptions, UpdateOptions},
 };
 use tracing::warn;
@@ -365,5 +365,4 @@ impl RefreshTokenRepository for MongoRefreshTokenRepository {
 
 fn is_write_conflict(err: &mongodb::error::Error) -> bool {
     matches!(*err.kind, ErrorKind::Command(ref cmd) if cmd.code == 112)
-        || err.contains_label(TRANSIENT_TRANSACTION_ERROR)
 }

@@ -2,6 +2,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use mongodb::bson::{DateTime as BsonDateTime, oid::ObjectId};
 use serde_json::json;
+use tracing::warn;
 
 use crate::{
     common::{
@@ -73,7 +74,7 @@ impl PermissionService {
                 .sort_by
                 .clone()
                 .unwrap_or_else(|| "name".to_string()),
-            sort_order: Some(pagination.sort_order_or_default()),
+            sort_order: pagination.sort_order,
         };
 
         let (perms, total) = self.permission_repo.find_all(&filter).await?;
@@ -126,6 +127,7 @@ impl PermissionService {
             resource,
             action,
             is_system: false,
+            version: 0,
             created_at: now,
             updated_at: now,
         };
@@ -168,7 +170,8 @@ impl PermissionService {
                 "Protected system permissions cannot be modified",
             ));
         }
-        self.ensure_actor_can_manage_custom_permission(actor, &perm)
+        let actor_access = self
+            .ensure_actor_can_manage_custom_permission(actor, &perm)
             .await?;
 
         let previous_name = perm.name.clone();
@@ -180,7 +183,9 @@ impl PermissionService {
             .action
             .map(|a| a.trim().to_lowercase())
             .unwrap_or_else(|| perm.action.clone());
-        if !actor.is_super_admin && (new_resource != perm.resource || new_action != perm.action) {
+        if !actor_access.is_super_admin
+            && (new_resource != perm.resource || new_action != perm.action)
+        {
             return Err(AppError::forbidden(
                 "PRIVILEGE_ESCALATION_DENIED",
                 "Only a Super Administrator can rename a permission's resource or action",
@@ -205,10 +210,11 @@ impl PermissionService {
             ));
         }
 
-        let updated = self
+        let updated = match self
             .permission_repo
             .update_fields(
                 perm_id,
+                perm.version,
                 &new_name,
                 &new_resource,
                 &new_action,
@@ -216,7 +222,21 @@ impl PermissionService {
                 BsonDateTime::now(),
             )
             .await?
-            .ok_or_else(|| AppError::not_found("PERMISSION_NOT_FOUND", "Permission not found"))?;
+        {
+            Some(updated) => updated,
+            None => {
+                if self.permission_repo.find_by_id(perm_id).await?.is_some() {
+                    return Err(AppError::conflict(
+                        "CONCURRENT_MODIFICATION",
+                        "Permission was modified concurrently by another request; please retry",
+                    ));
+                }
+                return Err(AppError::not_found(
+                    "PERMISSION_NOT_FOUND",
+                    "Permission not found",
+                ));
+            }
+        };
         self.permission_cache.invalidate_all().await;
         self.audit_service
             .record(
@@ -250,19 +270,34 @@ impl PermissionService {
                 "Protected system permissions cannot be deleted",
             ));
         }
-        self.ensure_actor_can_manage_custom_permission(actor, &perm)
+        let _ = self
+            .ensure_actor_can_manage_custom_permission(actor, &perm)
             .await?;
 
-        let deleted = self.permission_repo.delete(perm_id).await?;
+        let deleted = self.permission_repo.delete(perm_id, perm.version).await?;
         if !deleted {
+            if self.permission_repo.find_by_id(perm_id).await?.is_some() {
+                return Err(AppError::conflict(
+                    "CONCURRENT_MODIFICATION",
+                    "Permission was modified concurrently by another request; please retry",
+                ));
+            }
             return Err(AppError::not_found(
                 "PERMISSION_NOT_FOUND",
                 "Permission not found",
             ));
         }
-        self.role_repo
+        if let Err(err) = self
+            .role_repo
             .remove_permission_from_all_roles(perm_id)
-            .await?;
+            .await
+        {
+            warn!(
+                permission_id = %perm_id,
+                error = %err,
+                "Best-effort role permission cleanup failed after permission deletion"
+            );
+        }
         self.permission_cache.invalidate_all().await;
         self.audit_service
             .record(
@@ -305,13 +340,13 @@ impl PermissionService {
         &self,
         actor: &AuthenticatedUser,
         perm: &Permission,
-    ) -> Result<(), AppError> {
+    ) -> Result<crate::middleware::authorization::ResolvedAccess, AppError> {
         let actor_access = self
             .permission_cache
             .resolve_user_access_uncached(&actor.role_ids, &self.role_repo, &self.permission_repo)
             .await?;
         if actor_access.is_super_admin {
-            return Ok(());
+            return Ok(actor_access);
         }
         if !actor_access.permissions.contains(&perm.name) {
             return Err(AppError::forbidden(
@@ -344,6 +379,6 @@ impl PermissionService {
                 }
             }
         }
-        Ok(())
+        Ok(actor_access)
     }
 }

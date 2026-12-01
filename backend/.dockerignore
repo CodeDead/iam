@@ -4,8 +4,8 @@ target/
 !.env.example
 config/local.*
 tests/
-*.pem
-*.key
+**/*.pem
+**/*.key
 .idea/
 .vscode/
 .DS_Store

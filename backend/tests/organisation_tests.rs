@@ -1746,3 +1746,129 @@ async fn disabled_co_owner_does_not_allow_orphaning_organisation() {
         "LAST_ORG_OWNER_PROTECTED"
     );
 }
+
+#[actix_web::test]
+async fn self_service_owner_promotion_enforces_owned_organisation_quota() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let alice_reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Alice",
+                "last_name": "Quota",
+                "email": "alice-quota@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(alice_reg.status(), StatusCode::CREATED);
+    let alice_token = test::read_body_json::<Value, _>(alice_reg).await["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bob_reg = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(json!({
+                "first_name": "Bob",
+                "last_name": "Quota",
+                "email": "bob-quota@test.local",
+                "password": "StrongPassword123!",
+                "password_confirmation": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bob_reg.status(), StatusCode::CREATED);
+    let bob_body: Value = test::read_body_json(bob_reg).await;
+    let bob_token = bob_body["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bob_id = bob_body["data"]["user"]["id"].as_str().unwrap().to_string();
+
+    // Bob creates 10 organisations (hitting his self-service ownership quota).
+    for idx in 1..=10 {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/organisations")
+                .insert_header(("Authorization", format!("Bearer {bob_token}")))
+                .set_json(json!({ "name": format!("Bob Quota Org {idx}") }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    // Alice creates an organisation, invites Bob, and Bob accepts as member.
+    let alice_org = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/organisations")
+            .insert_header(("Authorization", format!("Bearer {alice_token}")))
+            .set_json(json!({ "name": "Alice Transfer Org" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(alice_org.status(), StatusCode::CREATED);
+    let alice_org_id = test::read_body_json::<Value, _>(alice_org).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/api/v1/organisations/{alice_org_id}/members"))
+                .insert_header(("Authorization", format!("Bearer {alice_token}")))
+                .set_json(json!({ "email": "bob-quota@test.local" }))
+                .to_request(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/api/v1/organisations/{alice_org_id}/accept"))
+                .insert_header(("Authorization", format!("Bearer {bob_token}")))
+                .to_request(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // Self-service owner Alice cannot bypass Bob's 10-org quota by promoting Bob to Owner.
+    let promote = test::call_service(
+        &app,
+        test::TestRequest::patch()
+            .uri(&format!(
+                "/api/v1/organisations/{alice_org_id}/members/{bob_id}"
+            ))
+            .insert_header(("Authorization", format!("Bearer {alice_token}")))
+            .set_json(json!({ "role": "owner" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(promote.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        test::read_body_json::<Value, _>(promote).await["error"]["code"],
+        "ORGANISATION_LIMIT_REACHED"
+    );
+}

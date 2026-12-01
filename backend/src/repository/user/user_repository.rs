@@ -49,6 +49,7 @@ pub trait UserRepository: Send + Sync {
     async fn find_by_email(&self, email: &str) -> Result<Option<User>, AppError>;
     async fn find_by_role_id(&self, role_id: ObjectId) -> Result<Vec<User>, AppError>;
     async fn find_all(&self, filter: &UserFilter) -> Result<(Vec<User>, u64), AppError>;
+    #[cfg(any(test, feature = "test-utils"))]
     async fn update(&self, user: &User) -> Result<User, AppError>;
     #[allow(clippy::too_many_arguments)]
     async fn update_profile_fields(
@@ -161,7 +162,14 @@ impl UserRepository for MongoUserRepository {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let cursor = self.collection.find(doc! { "_id": { "$in": ids } }).await?;
+        let options = FindOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
+        let cursor = self
+            .collection
+            .find(doc! { "_id": { "$in": ids } })
+            .with_options(options)
+            .await?;
         let users: Vec<User> = cursor.try_collect().await?;
         Ok(users)
     }
@@ -174,6 +182,7 @@ impl UserRepository for MongoUserRepository {
         let options = FindOptions::builder()
             .sort(doc! { "created_at": -1 })
             .limit(500)
+            .max_time(Duration::from_secs(10))
             .build();
         let cursor = self
             .collection
@@ -214,6 +223,7 @@ impl UserRepository for MongoUserRepository {
         Ok((items, total))
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     async fn update(&self, user: &User) -> Result<User, AppError> {
         let res = self
             .collection

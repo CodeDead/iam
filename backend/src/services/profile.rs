@@ -50,6 +50,7 @@ pub struct ProfileService {
     permission_cache: PermissionCache,
     audit_service: AuditService,
     super_admin_lock: DistributedMutex,
+    org_owner_delete_lock: DistributedMutex,
 }
 
 impl ProfileService {
@@ -74,11 +75,17 @@ impl ProfileService {
             permission_cache,
             audit_service,
             super_admin_lock: DistributedMutex::in_process("super_admin_mutation"),
+            org_owner_delete_lock: DistributedMutex::in_process("org_owner_account_delete"),
         }
     }
 
     pub fn with_super_admin_lock(mut self, lock: DistributedMutex) -> Self {
         self.super_admin_lock = lock;
+        self
+    }
+
+    pub fn with_org_owner_delete_lock(mut self, lock: DistributedMutex) -> Self {
+        self.org_owner_delete_lock = lock;
         self
     }
 
@@ -159,41 +166,53 @@ impl ProfileService {
 
         // Serialize last-Super-Admin verification-transition checks across concurrent requests
         // and re-fetch fresh user state inside the lock to defeat pre-Argon2id TOCTOU races.
-        let sa_guard = if email_changed && self.settings.app.require_email_verification {
+        let update_result = if email_changed && self.settings.app.require_email_verification {
             let guard = self.super_admin_lock.acquire().await?;
-            let fresh_user = self
-                .user_repo
-                .find_by_id(actor.user_id)
-                .await?
-                .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User profile not found"))?;
-            self.ensure_not_last_active_super_admin(
-                &fresh_user,
-                "Cannot change email for the last active Super Administrator while email verification is required",
-            )
-            .await?;
-            Some(guard)
-        } else {
-            None
-        };
-
-        // Field-scoped atomic $set with status=active (plus token_version & unlocked checks on
-        // email change) prevents overwriting concurrent admin disables, lockouts, or revocations.
-        let update_result = self
-            .user_repo
-            .update_profile_fields(
-                actor.user_id,
-                email_changed.then_some(user.token_version),
-                next_first_name,
-                next_last_name,
-                next_email,
-                self.settings.app.require_email_verification,
-                next_profile,
-                BsonDateTime::now(),
-            )
+            let guarded_result = async {
+                let fresh_user = self
+                    .user_repo
+                    .find_by_id(actor.user_id)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::not_found("USER_NOT_FOUND", "User profile not found")
+                    })?;
+                self.ensure_not_last_active_super_admin(
+                    &fresh_user,
+                    "Cannot change email for the last active Super Administrator while email verification is required",
+                )
+                .await?;
+                self.user_repo
+                    .update_profile_fields(
+                        actor.user_id,
+                        Some(user.token_version),
+                        next_first_name,
+                        next_last_name,
+                        next_email,
+                        self.settings.app.require_email_verification,
+                        next_profile,
+                        BsonDateTime::now(),
+                    )
+                    .await
+            }
             .await;
-        if let Some(guard) = sa_guard {
             guard.release().await;
-        }
+            guarded_result
+        } else {
+            // Field-scoped atomic $set with status=active (plus token_version & unlocked checks on
+            // email change) prevents overwriting concurrent admin disables, lockouts, or revocations.
+            self.user_repo
+                .update_profile_fields(
+                    actor.user_id,
+                    email_changed.then_some(user.token_version),
+                    next_first_name,
+                    next_last_name,
+                    next_email,
+                    self.settings.app.require_email_verification,
+                    next_profile,
+                    BsonDateTime::now(),
+                )
+                .await
+        };
         let updated = update_result?.ok_or_else(|| {
             AppError::forbidden(
                 "ACCOUNT_INACTIVE",
@@ -353,31 +372,67 @@ impl ProfileService {
             ));
         }
 
-        let sa_guard = self.super_admin_lock.acquire().await?;
-        let delete_result = async {
-            let fresh_user = self
-                .user_repo
-                .find_by_id(user.id)
-                .await?
-                .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
-            self.ensure_not_last_active_super_admin(
-                &fresh_user,
-                "Cannot delete the last active Super Administrator account",
-            )
-            .await?;
+        // Acquire super_admin_lock only when deleting a Super Administrator (concurrent promotion
+        // bumps token_version, causing delete_if_active to fail safely) and org_owner_delete_lock
+        // only when the user actively owns at least one organisation (serializing concurrent
+        // co-owner deletions so a shared org can never be left ownerless). Always acquire
+        // super_admin_lock before org_owner_delete_lock to prevent deadlocks.
+        let is_super_admin_target = self
+            .role_repo
+            .find_by_name(ROLE_SUPER_ADMIN)
+            .await?
+            .is_some_and(|sa_role| user.roles.contains(&sa_role.id));
+        let owns_organisations = self
+            .organisation_repo
+            .count_active_owned_by_user(user.id)
+            .await?
+            > 0;
 
-            validate_user_memberships_for_account_delete(
-                &self.organisation_repo,
-                &self.user_repo,
-                user.id,
-            )
-            .await?;
-            self.user_repo
-                .delete_if_active(user.id, user.token_version, BsonDateTime::now())
-                .await
+        let sa_guard = if is_super_admin_target {
+            Some(self.super_admin_lock.acquire().await?)
+        } else {
+            None
+        };
+        let delete_result = async {
+            let org_guard = if owns_organisations {
+                Some(self.org_owner_delete_lock.acquire().await?)
+            } else {
+                None
+            };
+            let inner_result = async {
+                if is_super_admin_target {
+                    let fresh_user =
+                        self.user_repo.find_by_id(user.id).await?.ok_or_else(|| {
+                            AppError::not_found("USER_NOT_FOUND", "User not found")
+                        })?;
+                    self.ensure_not_last_active_super_admin(
+                        &fresh_user,
+                        "Cannot delete the last active Super Administrator account",
+                    )
+                    .await?;
+                }
+                if owns_organisations {
+                    validate_user_memberships_for_account_delete(
+                        &self.organisation_repo,
+                        &self.user_repo,
+                        user.id,
+                    )
+                    .await?;
+                }
+                self.user_repo
+                    .delete_if_active(user.id, user.token_version, BsonDateTime::now())
+                    .await
+            }
+            .await;
+            if let Some(guard) = org_guard {
+                guard.release().await;
+            }
+            inner_result
         }
         .await;
-        sa_guard.release().await;
+        if let Some(guard) = sa_guard {
+            guard.release().await;
+        }
         let deleted = delete_result?;
         if !deleted {
             if self.user_repo.find_by_id(user.id).await?.is_some() {
@@ -388,15 +443,30 @@ impl ProfileService {
             }
             return Err(AppError::not_found("USER_NOT_FOUND", "User not found"));
         }
-        finalize_user_memberships_on_account_delete(
+        // User record is already deleted; run post-delete cleanup best-effort so cache invalidation
+        // and audit logging are never skipped on a transient downstream failure.
+        if let Err(err) = finalize_user_memberships_on_account_delete(
             &self.organisation_repo,
             &self.user_repo,
             &self.audit_service,
             actor,
             user.id,
         )
-        .await?;
-        self.refresh_token_repo.delete_all_for_user(user.id).await?;
+        .await
+        {
+            warn!(
+                user_id = %user.id,
+                error = %err,
+                "Best-effort organisation membership finalization failed after account deletion"
+            );
+        }
+        if let Err(err) = self.refresh_token_repo.delete_all_for_user(user.id).await {
+            warn!(
+                user_id = %user.id,
+                error = %err,
+                "Best-effort refresh token deletion failed after account deletion"
+            );
+        }
         self.permission_cache.invalidate_user(user.id).await;
 
         self.audit_service

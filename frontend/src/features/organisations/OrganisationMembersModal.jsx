@@ -98,8 +98,19 @@ const OrganisationMembersModal = ({
   const [memberSearch, setMemberSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [submitting, setSubmitting] = useState(false);
-  const [busyUserId, setBusyUserId] = useState(null);
+  const [busyUserIds, setBusyUserIds] = useState({});
   const [error, setError] = useState(null);
+
+  const setUserBusy = (userId, isBusy) => {
+    setBusyUserIds((prev) => {
+      if (isBusy) {
+        return { ...prev, [userId]: true };
+      }
+      const next = { ...prev };
+      delete next[userId];
+      return next;
+    });
+  };
 
   const normalizedQuery = memberSearch.trim().toLowerCase();
   const filteredMembers = members.filter((member) => {
@@ -168,7 +179,7 @@ const OrganisationMembersModal = ({
   const handleMemberUpdate = async (memberUserId, patch) => {
     if (!organisation) return;
     setError(null);
-    setBusyUserId(memberUserId);
+    setUserBusy(memberUserId, true);
     try {
       const updated = await organisationService.updateMember(organisation.id, memberUserId, patch);
       notifications.show({
@@ -180,7 +191,7 @@ const OrganisationMembersModal = ({
     } catch (err) {
       setError(extractApiError(err, 'Failed to update member'));
     } finally {
-      setBusyUserId(null);
+      setUserBusy(memberUserId, false);
     }
   };
 
@@ -217,7 +228,7 @@ const OrganisationMembersModal = ({
     const isInvited = member.status === 'invited';
     const isSelf = Boolean(currentUser?.id) && member.user_id === currentUser.id;
     setError(null);
-    setBusyUserId(member.user_id);
+    setUserBusy(member.user_id, true);
     try {
       const updated = await organisationService.removeMember(organisation.id, member.user_id);
       notifications.show({
@@ -236,7 +247,7 @@ const OrganisationMembersModal = ({
         extractApiError(err, isInvited ? 'Failed to cancel invitation' : 'Failed to remove member')
       );
     } finally {
-      setBusyUserId(null);
+      setUserBusy(member.user_id, false);
     }
   };
 
@@ -429,7 +440,9 @@ const OrganisationMembersModal = ({
                                     data={roleOptionsForMember}
                                     value={member.role || 'member'}
                                     allowDeselect={false}
-                                    disabled={busyUserId === member.user_id || isLastActiveOwner}
+                                    disabled={
+                                      Boolean(busyUserIds[member.user_id]) || isLastActiveOwner
+                                    }
                                     onChange={(val) => {
                                       if (val && val !== (member.role || 'member')) {
                                         requestMemberUpdate(member, { role: val });
@@ -462,7 +475,9 @@ const OrganisationMembersModal = ({
                                     }
                                     value={member.status}
                                     allowDeselect={false}
-                                    disabled={busyUserId === member.user_id || isLastActiveOwner}
+                                    disabled={
+                                      Boolean(busyUserIds[member.user_id]) || isLastActiveOwner
+                                    }
                                     onChange={(val) => {
                                       if (val && val !== member.status) {
                                         requestMemberUpdate(member, { status: val });
@@ -492,7 +507,7 @@ const OrganisationMembersModal = ({
                                       variant="subtle"
                                       color="red"
                                       leftSection={<IconX size={14} />}
-                                      loading={busyUserId === member.user_id}
+                                      loading={Boolean(busyUserIds[member.user_id])}
                                       aria-label={`Cancel invitation for ${member.email || member.user_id}`}
                                       onClick={() => handleRemoveMember(member)}
                                     >
@@ -509,7 +524,7 @@ const OrganisationMembersModal = ({
                                       <ActionIcon
                                         variant="subtle"
                                         color="red"
-                                        loading={busyUserId === member.user_id}
+                                        loading={Boolean(busyUserIds[member.user_id])}
                                         disabled={isLastActiveOwner}
                                         aria-label={`Remove ${member.email || member.user_id}`}
                                         onClick={() => handleRemoveMember(member)}

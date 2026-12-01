@@ -7,6 +7,8 @@ let accessToken = null;
 let csrfTokenMemory = null;
 let refreshPromise = null;
 let authEpoch = 0;
+let sessionIdentityEpoch = 0;
+let activeSessionUserId = null;
 let isLoggingOut = false;
 
 // Cross-tab auth coordination state (in-memory only).
@@ -42,11 +44,22 @@ export function isTransientRefreshError(err) {
   return code === 'ERR_NETWORK' || code === 'ECONNABORTED' || code === 'ETIMEDOUT';
 }
 
-function isStaleTimestamp(sentAt, threshold) {
+function isStrictlyBefore(timestamp, threshold) {
   if (threshold <= 0) {
     return false;
   }
-  return typeof sentAt !== 'number' || sentAt <= threshold;
+  return typeof timestamp !== 'number' || timestamp < threshold;
+}
+
+function isAtOrBefore(timestamp, threshold) {
+  if (threshold <= 0) {
+    return false;
+  }
+  return typeof timestamp !== 'number' || timestamp <= threshold;
+}
+
+function isWebLocksUnsupportedError(err) {
+  return err?.name === 'SecurityError' || err?.name === 'NotSupportedError';
 }
 
 function handleBroadcastMessage(event) {
@@ -56,11 +69,13 @@ function handleBroadcastMessage(event) {
   }
 
   if (message.type === 'AUTH_REFRESHED' && message.payload?.access_token) {
-    // Reject late or stale refresh broadcasts while logging out or sent prior to a local logout/login.
+    // Compare request start time (falling back to sentAt) fail-closed against lastLoggedOutAt so
+    // an in-flight refresh started before/at logout can never resurrect a signed-out session.
+    const originTime = typeof message.startedAt === 'number' ? message.startedAt : message.sentAt;
     if (
       isLoggingOut ||
-      isStaleTimestamp(message.sentAt, lastLoggedOutAt) ||
-      isStaleTimestamp(message.sentAt, lastSessionEstablishedAt)
+      isAtOrBefore(originTime, lastLoggedOutAt) ||
+      isStrictlyBefore(originTime, lastSessionEstablishedAt)
     ) {
       return;
     }
@@ -68,11 +83,21 @@ function handleBroadcastMessage(event) {
     // cannot overwrite the newer cross-tab session or broadcast AUTH_REFRESH_FAILED.
     authEpoch += 1;
     refreshPromise = null;
-    const now = Date.now();
+    const incomingUserId = message.payload?.user?.id || null;
+    if (
+      message.established ||
+      (activeSessionUserId && incomingUserId && activeSessionUserId !== incomingUserId)
+    ) {
+      sessionIdentityEpoch += 1;
+    }
+    if (incomingUserId) {
+      activeSessionUserId = incomingUserId;
+    }
+    const completedAt = typeof message.sentAt === 'number' ? message.sentAt : Date.now();
     lastSyncedSession = message.payload;
-    lastSyncedAt = now;
+    lastSyncedAt = Math.max(lastSyncedAt, completedAt);
     if (message.established) {
-      lastSessionEstablishedAt = now;
+      lastSessionEstablishedAt = Math.max(lastSessionEstablishedAt, completedAt);
     }
     setAuthTokens({
       accessToken: message.payload.access_token,
@@ -83,12 +108,13 @@ function handleBroadcastMessage(event) {
     }
     notifySyncWaiters({ type: 'refreshed', data: message.payload });
   } else if (message.type === 'AUTH_LOGGED_OUT') {
-    if (isStaleTimestamp(message.sentAt, lastSessionEstablishedAt)) {
+    if (isStrictlyBefore(message.sentAt, lastSessionEstablishedAt)) {
       return;
     }
+    const eventTime = typeof message.sentAt === 'number' ? message.sentAt : Date.now();
     lastSyncedSession = null;
     lastSyncedAt = 0;
-    lastLoggedOutAt = Date.now();
+    lastLoggedOutAt = Math.max(lastLoggedOutAt, eventTime);
     clearAuthTokens();
     if (sessionCallbacks.onLoggedOut) {
       sessionCallbacks.onLoggedOut();
@@ -97,15 +123,18 @@ function handleBroadcastMessage(event) {
     }
     notifySyncWaiters({ type: 'logged_out' });
   } else if (message.type === 'AUTH_REFRESH_FAILED') {
+    const failureOriginTime =
+      typeof message.startedAt === 'number' ? message.startedAt : message.sentAt;
     if (
-      isStaleTimestamp(message.sentAt, lastSessionEstablishedAt) ||
-      isStaleTimestamp(message.sentAt, lastSyncedAt)
+      isAtOrBefore(failureOriginTime, lastSessionEstablishedAt) ||
+      isAtOrBefore(failureOriginTime, lastSyncedAt)
     ) {
       return;
     }
+    const eventTime = typeof message.sentAt === 'number' ? message.sentAt : Date.now();
     lastSyncedSession = null;
     lastSyncedAt = 0;
-    lastRefreshFailedAt = Date.now();
+    lastRefreshFailedAt = Math.max(lastRefreshFailedAt, eventTime);
     clearAuthTokens();
     if (sessionCallbacks.onExpired) {
       sessionCallbacks.onExpired();
@@ -130,7 +159,10 @@ function ensureBroadcastChannel() {
   }
 }
 
-export function broadcastAuthRefreshed(data, { established = false } = {}) {
+export function broadcastAuthRefreshed(
+  data,
+  { established = false, sentAt = Date.now(), startedAt = sentAt } = {}
+) {
   const channel = ensureBroadcastChannel();
   if (!channel || !data?.access_token) {
     return;
@@ -140,7 +172,8 @@ export function broadcastAuthRefreshed(data, { established = false } = {}) {
       type: 'AUTH_REFRESHED',
       payload: data,
       established: Boolean(established),
-      sentAt: Date.now(),
+      startedAt,
+      sentAt,
     });
   } catch {
     // Ignore closed/unsupported channel errors.
@@ -165,7 +198,7 @@ export function broadcastAuthLoggedOut() {
   }
 }
 
-function broadcastAuthRefreshFailed() {
+function broadcastAuthRefreshFailed(startedAt = Date.now()) {
   lastSyncedSession = null;
   lastSyncedAt = 0;
   const now = Date.now();
@@ -175,7 +208,7 @@ function broadcastAuthRefreshFailed() {
     return;
   }
   try {
-    channel.postMessage({ type: 'AUTH_REFRESH_FAILED', sentAt: now });
+    channel.postMessage({ type: 'AUTH_REFRESH_FAILED', startedAt, sentAt: now });
   } catch {
     // Ignore closed/unsupported channel errors.
   }
@@ -196,10 +229,17 @@ export function setAuthTokens({ accessToken: nextAccess, csrfToken: nextCsrf }) 
   }
 }
 
-export function establishAuthSession({ accessToken: nextAccess, csrfToken: nextCsrf }) {
+export function establishAuthSession({
+  accessToken: nextAccess,
+  csrfToken: nextCsrf,
+  userId = null,
+}) {
   // Bump epoch and discard any in-flight startup refresh so a stale refresh cannot overwrite
   // or clear the freshly established login/register session.
+  ensureBroadcastChannel();
   authEpoch += 1;
+  sessionIdentityEpoch += 1;
+  activeSessionUserId = userId || null;
   refreshPromise = null;
   isLoggingOut = false;
   lastSessionEstablishedAt = Date.now();
@@ -216,6 +256,8 @@ export function getCsrfToken() {
 
 export function clearAuthTokens() {
   authEpoch += 1;
+  sessionIdentityEpoch += 1;
+  activeSessionUserId = null;
   refreshPromise = null;
   accessToken = null;
   csrfTokenMemory = null;
@@ -223,6 +265,8 @@ export function clearAuthTokens() {
 
 export function resetCrossTabSyncState() {
   authEpoch += 1;
+  sessionIdentityEpoch += 1;
+  activeSessionUserId = null;
   refreshPromise = null;
   isLoggingOut = false;
   lastSyncedSession = null;
@@ -256,7 +300,7 @@ export async function coordinateAuthEstablishment(establishFn) {
   } catch (err) {
     // Only fall back when Web Locks itself is unavailable (SecurityError/NotSupportedError);
     // rethrow API/application errors directly.
-    if (err?.name === 'SecurityError' || err?.name === 'NotSupportedError') {
+    if (isWebLocksUnsupportedError(err)) {
       return establishFn();
     }
     throw err;
@@ -267,6 +311,8 @@ export async function coordinateLogout(logoutFn) {
   // Bump epoch before awaiting network so any in-flight refresh cannot resurrect the session.
   isLoggingOut = true;
   authEpoch += 1;
+  sessionIdentityEpoch += 1;
+  activeSessionUserId = null;
   refreshPromise = null;
   lastSyncedSession = null;
   lastSyncedAt = 0;
@@ -296,7 +342,14 @@ export async function coordinateLogout(logoutFn) {
 
   try {
     if (webLocks) {
-      return await webLocks.request(AUTH_REFRESH_LOCK_NAME, runLogout);
+      try {
+        return await webLocks.request(AUTH_REFRESH_LOCK_NAME, runLogout);
+      } catch (err) {
+        if (isWebLocksUnsupportedError(err)) {
+          return await runLogout();
+        }
+        throw err;
+      }
     }
     return await runLogout();
   } finally {
@@ -336,6 +389,7 @@ function shouldSkipRefresh(url = '') {
 
 async function executeHttpRefresh() {
   const startEpoch = authEpoch;
+  const startedAt = Date.now();
   const csrf = getCsrfToken();
   const headers = csrf ? { [CSRF_HEADER_NAME]: csrf } : {};
   const response = await refreshClient.post('/auth/refresh', {}, { headers });
@@ -352,6 +406,14 @@ async function executeHttpRefresh() {
     throw new Error('Refresh response missing access token');
   }
 
+  const refreshedUserId = data?.user?.id || null;
+  if (activeSessionUserId && refreshedUserId && activeSessionUserId !== refreshedUserId) {
+    sessionIdentityEpoch += 1;
+  }
+  if (refreshedUserId) {
+    activeSessionUserId = refreshedUserId;
+  }
+
   setAuthTokens({
     accessToken: data.access_token,
     csrfToken: data.csrf_token,
@@ -361,7 +423,10 @@ async function executeHttpRefresh() {
     sessionCallbacks.onRefreshed(data);
   }
 
-  broadcastAuthRefreshed(data);
+  // Stamp completion time as sentAt (so contended tabs immediately reuse the new token) and
+  // request start time as startedAt (so a refresh initiated before another tab's logout cannot
+  // resurrect the logged-out session).
+  broadcastAuthRefreshed(data, { startedAt, sentAt: Date.now() });
   return data;
 }
 
@@ -403,17 +468,25 @@ async function runCoordinatedRefresh() {
   const initialAccessToken = accessToken;
 
   // Fast path: if no other tab holds the refresh lock, execute immediately without delay.
-  const immediateResult = await webLocks.request(
-    AUTH_REFRESH_LOCK_NAME,
-    { ifAvailable: true },
-    async (lock) => {
-      if (!lock) {
-        return { contended: true };
+  let immediateResult;
+  try {
+    immediateResult = await webLocks.request(
+      AUTH_REFRESH_LOCK_NAME,
+      { ifAvailable: true },
+      async (lock) => {
+        if (!lock) {
+          return { contended: true };
+        }
+        const data = await executeHttpRefresh();
+        return { contended: false, data };
       }
-      const data = await executeHttpRefresh();
-      return { contended: false, data };
+    );
+  } catch (err) {
+    if (isWebLocksUnsupportedError(err)) {
+      return executeHttpRefresh();
     }
-  );
+    throw err;
+  }
 
   if (!immediateResult.contended) {
     return immediateResult.data;
@@ -421,43 +494,50 @@ async function runCoordinatedRefresh() {
 
   // Another tab is actively rotating the refresh cookie. Wait for the lock to release
   // and reuse the freshly broadcast access token if one arrives, avoiding duplicate /refresh calls.
-  return webLocks.request(AUTH_REFRESH_LOCK_NAME, async () => {
-    if (lastLoggedOutAt >= startedAt) {
-      throw new Error('Session signed out in another tab');
-    }
-    if (lastRefreshFailedAt >= startedAt) {
-      throw new Error('Session refresh failed in another tab');
-    }
-    if (
-      lastSyncedSession?.access_token &&
-      lastSyncedAt >= startedAt &&
-      lastSyncedSession.access_token !== initialAccessToken
-    ) {
-      return lastSyncedSession;
-    }
+  try {
+    return await webLocks.request(AUTH_REFRESH_LOCK_NAME, async () => {
+      if (lastLoggedOutAt >= startedAt) {
+        throw new Error('Session signed out in another tab');
+      }
+      if (lastRefreshFailedAt >= startedAt) {
+        throw new Error('Session refresh failed in another tab');
+      }
+      if (
+        lastSyncedSession?.access_token &&
+        lastSyncedAt >= startedAt &&
+        lastSyncedSession.access_token !== initialAccessToken
+      ) {
+        return lastSyncedSession;
+      }
 
-    const syncedEvent = await waitForBroadcastSync(250);
-    if (syncedEvent?.type === 'refreshed' && syncedEvent.data?.access_token) {
-      return syncedEvent.data;
-    }
-    if (syncedEvent?.type === 'logged_out' || lastLoggedOutAt >= startedAt) {
-      throw new Error('Session signed out in another tab');
-    }
-    if (syncedEvent?.type === 'refresh_failed' || lastRefreshFailedAt >= startedAt) {
-      throw new Error('Session refresh failed in another tab');
-    }
+      const syncedEvent = await waitForBroadcastSync(250);
+      if (syncedEvent?.type === 'refreshed' && syncedEvent.data?.access_token) {
+        return syncedEvent.data;
+      }
+      if (syncedEvent?.type === 'logged_out' || lastLoggedOutAt >= startedAt) {
+        throw new Error('Session signed out in another tab');
+      }
+      if (syncedEvent?.type === 'refresh_failed' || lastRefreshFailedAt >= startedAt) {
+        throw new Error('Session refresh failed in another tab');
+      }
 
-    if (
-      lastSyncedSession?.access_token &&
-      lastSyncedAt >= startedAt &&
-      lastSyncedSession.access_token !== initialAccessToken
-    ) {
-      return lastSyncedSession;
-    }
+      if (
+        lastSyncedSession?.access_token &&
+        lastSyncedAt >= startedAt &&
+        lastSyncedSession.access_token !== initialAccessToken
+      ) {
+        return lastSyncedSession;
+      }
 
-    // Fallback: cookies have now been updated by the previous tab, so refreshing uses the new token.
-    return executeHttpRefresh();
-  });
+      // Fallback: cookies have now been updated by the previous tab, so refreshing uses the new token.
+      return executeHttpRefresh();
+    });
+  } catch (err) {
+    if (isWebLocksUnsupportedError(err)) {
+      return executeHttpRefresh();
+    }
+    throw err;
+  }
 }
 
 export async function performTokenRefresh() {
@@ -466,6 +546,7 @@ export async function performTokenRefresh() {
   }
 
   const startEpoch = authEpoch;
+  const refreshStartedAt = Date.now();
   const activePromise = (async () => {
     try {
       return await runCoordinatedRefresh();
@@ -477,7 +558,7 @@ export async function performTokenRefresh() {
         clearAuthTokens();
         const status = err?.response?.status;
         if (status === 400 || status === 401 || status === 403) {
-          broadcastAuthRefreshFailed();
+          broadcastAuthRefreshFailed(refreshStartedAt);
         }
         if (sessionCallbacks.onExpired) {
           sessionCallbacks.onExpired();
@@ -497,6 +578,10 @@ export async function performTokenRefresh() {
 
 apiClient.interceptors.request.use((config) => {
   const nextConfig = { ...config, headers: { ...(config.headers || {}) } };
+  if (nextConfig._sessionIdentityEpoch === undefined) {
+    nextConfig._sessionIdentityEpoch = sessionIdentityEpoch;
+    nextConfig._sessionUserId = activeSessionUserId;
+  }
   if (accessToken) {
     nextConfig.headers.Authorization = `Bearer ${accessToken}`;
   }
@@ -560,8 +645,17 @@ apiClient.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    // If another tab or concurrent request already rotated the access token while this
-    // request was in flight, retry once with the fresh token before invoking /auth/refresh.
+    // Never replay an in-flight request across an account/session switch (e.g. User B logging in
+    // on another tab while User A's mutating request was in flight).
+    if (
+      originalRequest._sessionIdentityEpoch !== undefined &&
+      originalRequest._sessionIdentityEpoch !== sessionIdentityEpoch
+    ) {
+      return Promise.reject(error);
+    }
+
+    // If another tab or concurrent request already rotated the access token for the SAME session
+    // while this request was in flight, retry once with the fresh token before invoking /auth/refresh.
     const requestAuthHeader =
       originalRequest.headers?.Authorization || originalRequest.headers?.authorization;
     if (
@@ -582,6 +676,15 @@ apiClient.interceptors.response.use(
 
     try {
       const data = await performTokenRefresh();
+      if (
+        (originalRequest._sessionIdentityEpoch !== undefined &&
+          originalRequest._sessionIdentityEpoch !== sessionIdentityEpoch) ||
+        (originalRequest._sessionUserId &&
+          data?.user?.id &&
+          data.user.id !== originalRequest._sessionUserId)
+      ) {
+        return Promise.reject(error);
+      }
       originalRequest.headers = {
         ...(originalRequest.headers || {}),
         Authorization: `Bearer ${data.access_token}`,

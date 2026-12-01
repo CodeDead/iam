@@ -5,6 +5,7 @@ use std::{
 
 use mongodb::bson::{DateTime as BsonDateTime, oid::ObjectId};
 use serde_json::json;
+use tracing::warn;
 
 use crate::{
     common::{
@@ -90,7 +91,7 @@ impl RoleService {
                 .sort_by
                 .clone()
                 .unwrap_or_else(|| "name".to_string()),
-            sort_order: Some(pagination.sort_order_or_default()),
+            sort_order: pagination.sort_order,
         };
 
         let (roles, total) = self.role_repo.find_all(&filter).await?;
@@ -150,6 +151,7 @@ impl RoleService {
             description: req.description.trim().to_string(),
             permissions: permissions.iter().map(|p| p.id).collect(),
             is_system: false,
+            version: 0,
             created_at: now,
             updated_at: now,
         };
@@ -191,14 +193,18 @@ impl RoleService {
 
         let role_id = parse_object_id(id)?;
         let role = self.find_role_or_not_found(role_id).await?;
+        let actor_access = self
+            .permission_cache
+            .resolve_user_access_uncached(&actor.role_ids, &self.role_repo, &self.permission_repo)
+            .await?;
 
-        if role.name == ROLE_SUPER_ADMIN && !actor.is_super_admin {
+        if role.name == ROLE_SUPER_ADMIN && !actor_access.is_super_admin {
             return Err(AppError::forbidden(
                 "PRIVILEGE_ESCALATION_DENIED",
                 "Only a Super Administrator can modify the Super Administrator role",
             ));
         }
-        if role.is_system && !actor.is_super_admin {
+        if role.is_system && !actor_access.is_super_admin {
             return Err(AppError::forbidden(
                 "SYSTEM_ROLE_PROTECTED",
                 "Only a Super Administrator can modify protected system roles",
@@ -217,9 +223,12 @@ impl RoleService {
                         "Protected system roles cannot be renamed",
                     ));
                 }
-                if is_reserved_system_role_name(&trimmed)
-                    || self.role_repo.find_by_name(&trimmed).await?.is_some()
-                {
+                let conflicts_with_other = self
+                    .role_repo
+                    .find_by_name(&trimmed)
+                    .await?
+                    .is_some_and(|existing| existing.id != role.id);
+                if is_reserved_system_role_name(&trimmed) || conflicts_with_other {
                     return Err(AppError::conflict(
                         "ROLE_ALREADY_EXISTS",
                         format!("A role named '{trimmed}' already exists"),
@@ -234,11 +243,28 @@ impl RoleService {
         };
         let next_description = req.description.map(|d| d.trim().to_string());
 
-        let updated = self
+        let updated = match self
             .role_repo
-            .update_metadata(role_id, next_name, next_description, BsonDateTime::now())
+            .update_metadata(
+                role_id,
+                role.version,
+                next_name,
+                next_description,
+                BsonDateTime::now(),
+            )
             .await?
-            .ok_or_else(|| AppError::not_found("ROLE_NOT_FOUND", "Role not found"))?;
+        {
+            Some(updated) => updated,
+            None => {
+                if self.role_repo.find_by_id(role_id).await?.is_some() {
+                    return Err(AppError::conflict(
+                        "CONCURRENT_MODIFICATION",
+                        "Role was modified concurrently by another request; please retry",
+                    ));
+                }
+                return Err(AppError::not_found("ROLE_NOT_FOUND", "Role not found"));
+            }
+        };
         self.permission_cache.invalidate_all().await;
         self.audit_service
             .record(
@@ -276,7 +302,11 @@ impl RoleService {
             .await?;
 
         let fallback_role = self.role_repo.find_by_name(ROLE_USER).await?;
-        if !actor.is_super_admin
+        let actor_access = self
+            .permission_cache
+            .resolve_user_access_uncached(&actor.role_ids, &self.role_repo, &self.permission_repo)
+            .await?;
+        if !actor_access.is_super_admin
             && let Some(ref fallback) = fallback_role
         {
             let fallback_perms = self
@@ -288,13 +318,27 @@ impl RoleService {
         }
         let fallback_role_id = fallback_role.map(|r| r.id);
 
-        let deleted = self.role_repo.delete(role_id).await?;
+        let deleted = self.role_repo.delete(role_id, role.version).await?;
         if !deleted {
+            if self.role_repo.find_by_id(role_id).await?.is_some() {
+                return Err(AppError::conflict(
+                    "CONCURRENT_MODIFICATION",
+                    "Role was modified concurrently by another request; please retry",
+                ));
+            }
             return Err(AppError::not_found("ROLE_NOT_FOUND", "Role not found"));
         }
-        self.user_repo
+        if let Err(err) = self
+            .user_repo
             .remove_role_from_all_users(role_id, fallback_role_id)
-            .await?;
+            .await
+        {
+            warn!(
+                role_id = %role_id,
+                error = %err,
+                "Best-effort user role cleanup failed after role deletion"
+            );
+        }
         self.permission_cache.invalidate_all().await;
         self.audit_service
             .record(
@@ -332,14 +376,18 @@ impl RoleService {
 
         let role_id = parse_object_id(id)?;
         let role = self.find_role_or_not_found(role_id).await?;
+        let actor_access = self
+            .permission_cache
+            .resolve_user_access_uncached(&actor.role_ids, &self.role_repo, &self.permission_repo)
+            .await?;
 
-        if role.name == ROLE_SUPER_ADMIN && !actor.is_super_admin {
+        if role.name == ROLE_SUPER_ADMIN && !actor_access.is_super_admin {
             return Err(AppError::forbidden(
                 "PRIVILEGE_ESCALATION_DENIED",
                 "Only a Super Administrator can modify Super Administrator permissions",
             ));
         }
-        if role.is_system && !actor.is_super_admin {
+        if role.is_system && !actor_access.is_super_admin {
             return Err(AppError::forbidden(
                 "SYSTEM_ROLE_PROTECTED",
                 "Only a Super Administrator can modify permissions of protected system roles",
@@ -374,11 +422,22 @@ impl RoleService {
         previous_perm_names.sort();
 
         let next_perm_ids: Vec<ObjectId> = permissions.iter().map(|p| p.id).collect();
-        let updated = self
+        let updated = match self
             .role_repo
-            .update_permissions(role_id, &next_perm_ids, BsonDateTime::now())
+            .update_permissions(role_id, role.version, &next_perm_ids, BsonDateTime::now())
             .await?
-            .ok_or_else(|| AppError::not_found("ROLE_NOT_FOUND", "Role not found"))?;
+        {
+            Some(updated) => updated,
+            None => {
+                if self.role_repo.find_by_id(role_id).await?.is_some() {
+                    return Err(AppError::conflict(
+                        "CONCURRENT_MODIFICATION",
+                        "Role was modified concurrently by another request; please retry",
+                    ));
+                }
+                return Err(AppError::not_found("ROLE_NOT_FOUND", "Role not found"));
+            }
+        };
         self.permission_cache.invalidate_all().await;
 
         let mut perm_dtos: Vec<PermissionResponse> = permissions

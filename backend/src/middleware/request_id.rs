@@ -174,7 +174,8 @@ where
             .map(ToString::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         req.extensions_mut().insert(RequestId(request_id.clone()));
-        let is_swagger_ui = enable_swagger_ui && req.path().starts_with("/swagger-ui");
+        let is_swagger_ui = enable_swagger_ui
+            && (req.path() == "/swagger-ui" || req.path().starts_with("/swagger-ui/"));
 
         Box::pin(async move {
             let mut res = service.call(req).await?;

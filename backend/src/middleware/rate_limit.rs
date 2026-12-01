@@ -131,30 +131,96 @@ impl ProxyTrustConfig {
 
 struct ClientBucket {
     timestamps: VecDeque<Instant>,
-    last_seen: Instant,
+    last_seq: u64,
 }
 
 impl ClientBucket {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, seq: u64) -> Self {
         let mut timestamps = VecDeque::new();
         timestamps.push_back(now);
         Self {
             timestamps,
-            last_seen: now,
+            last_seq: seq,
         }
     }
 }
 
 struct RateLimitState {
     buckets: HashMap<String, ClientBucket>,
+    touch_order: VecDeque<(String, u64)>,
+    next_seq: u64,
     last_sweep: Instant,
 }
+
+const MAX_TOUCH_ORDER_SLACK: usize = MAX_TRACKED_KEYS_PER_SHARD * 2;
+const MAX_EVICTION_PROBES: usize = 32;
 
 impl RateLimitState {
     fn new() -> Self {
         Self {
             buckets: HashMap::new(),
+            touch_order: VecDeque::new(),
+            next_seq: 0,
             last_sweep: Instant::now(),
+        }
+    }
+
+    fn compact_touch_order(&mut self) {
+        let buckets = &self.buckets;
+        self.touch_order
+            .retain(|(k, seq)| buckets.get(k).is_some_and(|b| b.last_seq == *seq));
+    }
+
+    fn record_touch(&mut self, key: &str) -> u64 {
+        if self.touch_order.len() >= MAX_TOUCH_ORDER_SLACK {
+            // Compact before pushing the new entry (while buckets and touch_order are consistent)
+            // so the newly recorded sequence is never dropped before the caller stores bucket.last_seq.
+            self.compact_touch_order();
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.touch_order.push_back((key.to_string(), seq));
+        seq
+    }
+
+    fn evict_one_lru(&mut self, max_requests: usize) {
+        let mut deferred: Vec<(String, u64)> = Vec::new();
+        let mut evicted = false;
+        let mut live_checked = 0usize;
+
+        while live_checked < MAX_EVICTION_PROBES {
+            let Some((candidate_key, candidate_seq)) = self.touch_order.pop_front() else {
+                break;
+            };
+            let Some(bucket) = self.buckets.get(&candidate_key) else {
+                continue;
+            };
+            if bucket.last_seq != candidate_seq {
+                // Superseded touch entry; discard without spending the live-probe budget.
+                continue;
+            }
+            live_checked += 1;
+            // Prefer evicting non-rate-limited buckets first so a flood cannot reset
+            // actively throttled clients.
+            if bucket.timestamps.len() < max_requests {
+                self.buckets.remove(&candidate_key);
+                evicted = true;
+                break;
+            }
+            deferred.push((candidate_key, candidate_seq));
+        }
+
+        if !evicted {
+            if let Some((oldest_limited_key, _)) = deferred.first() {
+                self.buckets.remove(oldest_limited_key);
+                deferred.remove(0);
+            } else if let Some(any_key) = self.buckets.keys().next().cloned() {
+                self.buckets.remove(&any_key);
+            }
+        }
+
+        for entry in deferred.into_iter().rev() {
+            self.touch_order.push_front(entry);
         }
     }
 
@@ -169,6 +235,7 @@ impl RateLimitState {
             }
             !bucket.timestamps.is_empty()
         });
+        self.compact_touch_order();
         self.last_sweep = now;
     }
 }
@@ -298,53 +365,49 @@ where
                         guard.sweep_stale(now, window);
                     }
                     if guard.buckets.len() >= MAX_TRACKED_KEYS_PER_SHARD {
-                        // Prefer evicting the least-recently-seen non-rate-limited key so a flood
-                        // cannot reset an actively rate-limited client's bucket first.
-                        let oldest_key = guard
-                            .buckets
-                            .iter()
-                            .filter(|(_, bucket)| bucket.timestamps.len() < max_requests)
-                            .min_by_key(|(_, bucket)| bucket.last_seen)
-                            .or_else(|| {
-                                guard
-                                    .buckets
-                                    .iter()
-                                    .min_by_key(|(_, bucket)| bucket.last_seen)
-                            })
-                            .map(|(k, _)| k.clone());
-                        if let Some(oldest_key) = oldest_key {
-                            guard.buckets.remove(&oldest_key);
-                        }
+                        guard.evict_one_lru(max_requests);
                     }
-                    guard.buckets.insert(client_key, ClientBucket::new(now));
+                    let seq = guard.record_touch(&client_key);
+                    guard
+                        .buckets
+                        .insert(client_key, ClientBucket::new(now, seq));
                     None
                 } else {
-                    let bucket = guard
-                        .buckets
-                        .entry(client_key)
-                        .or_insert_with(|| ClientBucket {
-                            timestamps: VecDeque::new(),
-                            last_seen: now,
+                    let retry_after = {
+                        let bucket = guard.buckets.entry(client_key.clone()).or_insert_with(|| {
+                            ClientBucket {
+                                timestamps: VecDeque::new(),
+                                last_seq: 0,
+                            }
                         });
-                    bucket.last_seen = now;
-                    while let Some(&front) = bucket.timestamps.front() {
-                        if now.duration_since(front) >= window {
-                            bucket.timestamps.pop_front();
+                        while let Some(&front) = bucket.timestamps.front() {
+                            if now.duration_since(front) >= window {
+                                bucket.timestamps.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        if bucket.timestamps.len() >= max_requests {
+                            let remaining = bucket
+                                .timestamps
+                                .front()
+                                .map(|&oldest| window.saturating_sub(now.duration_since(oldest)))
+                                .unwrap_or(window);
+                            Some(remaining.as_secs().max(1))
                         } else {
-                            break;
+                            bucket.timestamps.push_back(now);
+                            None
+                        }
+                    };
+                    // Only record touch-order updates on admitted requests so rejected 429 floods
+                    // cannot churn touch_order.
+                    if retry_after.is_none() {
+                        let seq = guard.record_touch(&client_key);
+                        if let Some(bucket) = guard.buckets.get_mut(&client_key) {
+                            bucket.last_seq = seq;
                         }
                     }
-                    if bucket.timestamps.len() >= max_requests {
-                        let remaining = bucket
-                            .timestamps
-                            .front()
-                            .map(|&oldest| window.saturating_sub(now.duration_since(oldest)))
-                            .unwrap_or(window);
-                        Some(remaining.as_secs().max(1))
-                    } else {
-                        bucket.timestamps.push_back(now);
-                        None
-                    }
+                    retry_after
                 }
             };
 
@@ -421,22 +484,20 @@ fn extract_client_ip_addr(req: &HttpRequest, proxy_trust: &ProxyTrustConfig) -> 
         }
     }
 
-    // Walk X-Forwarded-For from right to left, peeling off trusted proxy hops to pick
-    // the nearest untrusted client IP appended by our proxy chain. Stop immediately if an
-    // unparseable entry is encountered so malformed hops cannot be skipped into spoofed entries.
-    let xff_tokens: Vec<&str> = req
-        .headers()
-        .get_all(X_FORWARDED_FOR_HEADER)
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    // Walk X-Forwarded-For from right to left using raw header bytes so non-ASCII bytes in an
+    // untrusted left-hand prefix cannot drop the entire header or trigger a fallback to X-Real-IP.
+    // Stop immediately if an unparseable or non-UTF8 hop is encountered.
+    let mut xff_headers = req.headers().get_all(X_FORWARDED_FOR_HEADER).peekable();
+    if xff_headers.peek().is_some() {
+        let xff_tokens: Vec<&[u8]> = xff_headers
+            .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+            .map(|slice| slice.trim_ascii())
+            .filter(|slice| !slice.is_empty())
+            .collect();
 
-    if !xff_tokens.is_empty() {
         let mut rightmost_valid: Option<IpAddr> = None;
         for token in xff_tokens.iter().rev() {
-            let Some(ip) = parse_ip_str(token) else {
+            let Some(ip) = std::str::from_utf8(token).ok().and_then(parse_ip_str) else {
                 return peer_ip.or(rightmost_valid);
             };
             if rightmost_valid.is_none() {
@@ -446,8 +507,8 @@ fn extract_client_ip_addr(req: &HttpRequest, proxy_trust: &ProxyTrustConfig) -> 
                 return Some(ip);
             }
         }
-        // Every hop in X-Forwarded-For is a trusted/private IP: do NOT fall back to the
-        // attacker-spoofable leftmost entry; use the direct socket peer (or rightmost hop in tests).
+        // Every hop in X-Forwarded-For is a trusted/private IP (or the header was empty):
+        // never fall through to X-Real-IP or the spoofable leftmost entry.
         return peer_ip.or(rightmost_valid);
     }
 
@@ -659,5 +720,118 @@ mod tests {
             extract_client_ip(&req, &proxy_config(true, false)).as_deref(),
             Some("10.0.0.5")
         );
+    }
+
+    #[test]
+    fn non_ascii_or_empty_xff_never_falls_back_to_spoofed_x_real_ip() {
+        // Non-ASCII client prefix with proxy-appended client IP resolves the rightmost untrusted IP.
+        let with_proxy_hop = TestRequest::default()
+            .peer_addr(SocketAddr::from(([10, 0, 0, 5], 44321)))
+            .insert_header((
+                HeaderName::from_static("x-forwarded-for"),
+                HeaderValue::from_bytes(b"\x80, 198.51.100.55")
+                    .unwrap_or_else(|_| HeaderValue::from_static("invalid")),
+            ))
+            .insert_header(("X-Real-IP", "203.0.113.99"))
+            .to_http_request();
+        assert_eq!(
+            extract_client_ip(&with_proxy_hop, &proxy_config(true, false)).as_deref(),
+            Some("198.51.100.55")
+        );
+
+        // Non-ASCII XFF without valid rightmost hop falls back to peer_ip, never X-Real-IP.
+        let raw_non_ascii = TestRequest::default()
+            .peer_addr(SocketAddr::from(([10, 0, 0, 5], 44321)))
+            .insert_header((
+                HeaderName::from_static("x-forwarded-for"),
+                HeaderValue::from_bytes(b"\x80\xff")
+                    .unwrap_or_else(|_| HeaderValue::from_static("invalid")),
+            ))
+            .insert_header(("X-Real-IP", "203.0.113.99"))
+            .to_http_request();
+        assert_eq!(
+            extract_client_ip(&raw_non_ascii, &proxy_config(true, false)).as_deref(),
+            Some("10.0.0.5")
+        );
+
+        // Empty XFF header still prevents falling through to spoofed X-Real-IP.
+        let empty_xff = TestRequest::default()
+            .peer_addr(SocketAddr::from(([10, 0, 0, 5], 44321)))
+            .insert_header(("X-Forwarded-For", "   "))
+            .insert_header(("X-Real-IP", "203.0.113.99"))
+            .to_http_request();
+        assert_eq!(
+            extract_client_ip(&empty_xff, &proxy_config(true, false)).as_deref(),
+            Some("10.0.0.5")
+        );
+    }
+
+    #[test]
+    fn touch_order_remains_bounded_and_eviction_preserves_rate_limited_clients() {
+        let mut state = RateLimitState::new();
+        let now = Instant::now();
+
+        // Client A makes 1 request and remains at front of touch_order; Client B touches 10,000 times.
+        let seq_a = state.record_touch("client-a");
+        state
+            .buckets
+            .insert("client-a".to_string(), ClientBucket::new(now, seq_a));
+        let seq_b0 = state.record_touch("client-b");
+        state
+            .buckets
+            .insert("client-b".to_string(), ClientBucket::new(now, seq_b0));
+        for _ in 0..10_000 {
+            let seq = state.record_touch("client-b");
+            if let Some(bucket) = state.buckets.get_mut("client-b") {
+                bucket.last_seq = seq;
+            }
+        }
+        assert!(
+            state.touch_order.len() <= MAX_TOUCH_ORDER_SLACK,
+            "touch_order grew beyond slack bound: {}",
+            state.touch_order.len()
+        );
+        let latest_b_seq = state.buckets.get("client-b").map(|b| b.last_seq);
+        assert!(
+            state
+                .touch_order
+                .iter()
+                .any(|(k, seq)| k == "client-b" && Some(*seq) == latest_b_seq),
+            "most recent touch for client-b must remain present in touch_order after compaction"
+        );
+
+        // Even when >32 stale entries precede an actively limited client and a non-limited client,
+        // evict_one_lru skips stale entries and evicts the non-limited client instead of the limited one.
+        let mut evict_state = RateLimitState::new();
+        let max_requests = 2;
+        let seq_limited = evict_state.record_touch("limited");
+        let mut limited_bucket = ClientBucket::new(now, seq_limited);
+        limited_bucket.timestamps.push_back(now); // len == max_requests (actively limited)
+        evict_state
+            .buckets
+            .insert("limited".to_string(), limited_bucket);
+
+        // Push 40 stale touches for "churn" before inserting "idle"
+        let seq_churn0 = evict_state.record_touch("churn");
+        evict_state
+            .buckets
+            .insert("churn".to_string(), ClientBucket::new(now, seq_churn0));
+        for _ in 0..40 {
+            let seq = evict_state.record_touch("churn");
+            if let Some(b) = evict_state.buckets.get_mut("churn") {
+                b.last_seq = seq;
+            }
+        }
+        let seq_idle = evict_state.record_touch("idle");
+        evict_state
+            .buckets
+            .insert("idle".to_string(), ClientBucket::new(now, seq_idle));
+
+        evict_state.evict_one_lru(max_requests);
+        assert!(
+            evict_state.buckets.contains_key("limited"),
+            "actively rate-limited client must not be evicted before non-limited clients"
+        );
+        assert_eq!(evict_state.buckets.len(), 2);
     }
 }

@@ -104,6 +104,7 @@ pub async fn seed_system_rbac(
                 resource: resource.to_string(),
                 action: action.to_string(),
                 is_system: true,
+                version: 0,
                 created_at: now,
                 updated_at: now,
             };
@@ -222,6 +223,7 @@ pub async fn seed_system_rbac(
                 description: description.to_string(),
                 permissions,
                 is_system: true,
+                version: 0,
                 created_at: now,
                 updated_at: now,
             };

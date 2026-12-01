@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -15,12 +15,17 @@ use actix_web::{
     body::EitherBody,
     dev::{Service, ServiceRequest, ServiceResponse, Transform, forward_ready},
 };
-use mongodb::bson::oid::ObjectId;
+use mongodb::{
+    Collection, Database,
+    bson::{Document, doc, oid::ObjectId},
+    options::{FindOneAndUpdateOptions, FindOneOptions, ReturnDocument},
+};
 use tokio::sync::RwLock;
+use tracing::warn;
 
 use crate::{
     common::errors::AppError,
-    database::seed::ROLE_SUPER_ADMIN,
+    database::{mongodb::SYSTEM_METADATA_COLLECTION, seed::ROLE_SUPER_ADMIN},
     middleware::authentication::AuthenticatedUser,
     repository::{
         permission::permission_repository::PermissionRepository,
@@ -50,12 +55,62 @@ fn sorted_role_ids(role_ids: &[ObjectId]) -> Vec<ObjectId> {
 }
 
 const MAX_PERMISSION_CACHE_ENTRIES: usize = 10_000;
+const RBAC_VERSION_DOC_ID: &str = "rbac_version";
+const RBAC_VERSION_POLL_INTERVAL_MS: u64 = 1_000;
+const RBAC_VERSION_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct RemoteVersionTracker {
+    epoch: Instant,
+    last_checked_ms: AtomicU64,
+    known_version: AtomicI64,
+}
+
+impl RemoteVersionTracker {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_checked_ms: AtomicU64::new(0),
+            known_version: AtomicI64::new(0),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
+    fn try_claim_poll_window(&self) -> bool {
+        let now_ms = self.elapsed_ms();
+        loop {
+            let prev = self.last_checked_ms.load(Ordering::Acquire);
+            if prev != 0 && now_ms.saturating_sub(prev) < RBAC_VERSION_POLL_INTERVAL_MS {
+                return false;
+            }
+            if self
+                .last_checked_ms
+                .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn advance_known_version(&self, candidate: i64) -> bool {
+        let prev = self.known_version.fetch_max(candidate, Ordering::AcqRel);
+        candidate > prev
+    }
+}
 
 #[derive(Clone)]
 pub struct PermissionCache {
     ttl: Duration,
     entries: Arc<RwLock<HashMap<ObjectId, CacheEntry>>>,
     generation: Arc<AtomicU64>,
+    remote_meta: Option<Collection<Document>>,
+    remote_tracker: Arc<RemoteVersionTracker>,
 }
 
 impl PermissionCache {
@@ -64,6 +119,62 @@ impl PermissionCache {
             ttl: Duration::from_secs(ttl_seconds),
             entries: Arc::new(RwLock::new(HashMap::new())),
             generation: Arc::new(AtomicU64::new(0)),
+            remote_meta: None,
+            remote_tracker: Arc::new(RemoteVersionTracker::new()),
+        }
+    }
+
+    pub fn with_mongodb(ttl_seconds: u64, db: &Database) -> Self {
+        Self {
+            ttl: Duration::from_secs(ttl_seconds),
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            generation: Arc::new(AtomicU64::new(0)),
+            remote_meta: Some(db.collection(SYSTEM_METADATA_COLLECTION)),
+            remote_tracker: Arc::new(RemoteVersionTracker::new()),
+        }
+    }
+
+    async fn clear_local_entries(&self) {
+        let mut guard = self.entries.write().await;
+        guard.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    async fn sync_remote_rbac_version(&self) {
+        let Some(ref coll) = self.remote_meta else {
+            return;
+        };
+        if self.ttl.is_zero() || !self.remote_tracker.try_claim_poll_window() {
+            return;
+        }
+        // Only the single winner of the 1s poll window queries MongoDB, with a short timeout
+        // and no mutex held across network I/O so other workers never block during DB latency.
+        let options = FindOneOptions::builder()
+            .max_time(RBAC_VERSION_QUERY_TIMEOUT)
+            .build();
+        match coll
+            .find_one(doc! { "_id": RBAC_VERSION_DOC_ID })
+            .with_options(options)
+            .await
+        {
+            Ok(Some(doc)) => {
+                let remote_ver = doc
+                    .get_i64("version")
+                    .ok()
+                    .or_else(|| doc.get_i32("version").ok().map(i64::from))
+                    .unwrap_or(0);
+                if self.remote_tracker.advance_known_version(remote_ver) {
+                    self.clear_local_entries().await;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Failed to poll shared RBAC version from MongoDB; clearing local permission cache defensively"
+                );
+                self.clear_local_entries().await;
+            }
         }
     }
 
@@ -106,6 +217,7 @@ impl PermissionCache {
         role_repo: &Arc<dyn RoleRepository>,
         permission_repo: &Arc<dyn PermissionRepository>,
     ) -> Result<ResolvedAccess, AppError> {
+        self.sync_remote_rbac_version().await;
         let normalized_roles = sorted_role_ids(role_ids);
         let start_generation = self.generation.load(Ordering::Acquire);
         if !self.ttl.is_zero() {
@@ -159,9 +271,44 @@ impl PermissionCache {
     }
 
     pub async fn invalidate_all(&self) {
-        let mut guard = self.entries.write().await;
-        guard.clear();
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.clear_local_entries().await;
+        if let Some(ref coll) = self.remote_meta {
+            let options = FindOneAndUpdateOptions::builder()
+                .upsert(true)
+                .return_document(ReturnDocument::After)
+                .max_time(RBAC_VERSION_QUERY_TIMEOUT)
+                .build();
+            match coll
+                .find_one_and_update(
+                    doc! { "_id": RBAC_VERSION_DOC_ID },
+                    doc! { "$inc": { "version": 1_i64 } },
+                )
+                .with_options(options)
+                .await
+            {
+                Ok(Some(doc)) => {
+                    let next_ver = doc
+                        .get_i64("version")
+                        .ok()
+                        .or_else(|| doc.get_i32("version").ok().map(i64::from))
+                        .unwrap_or(0);
+                    // Re-clear local entries after bumping the remote counter so concurrent
+                    // cross-replica revocations interleaved during this DB roundtrip are never swallowed.
+                    self.clear_local_entries().await;
+                    self.remote_tracker.advance_known_version(next_ver);
+                    self.remote_tracker
+                        .last_checked_ms
+                        .store(self.remote_tracker.elapsed_ms(), Ordering::Release);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Failed to bump shared RBAC version in MongoDB during cache invalidation"
+                    );
+                }
+            }
+        }
     }
 }
 

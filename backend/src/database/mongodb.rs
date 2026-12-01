@@ -8,7 +8,10 @@ use mongodb::{
     Client, Collection, Database, IndexModel,
     bson::{DateTime as BsonDateTime, Document, doc},
     error::ErrorKind,
-    options::{ClientOptions, Collation, CollationStrength, IndexOptions},
+    options::{
+        ClientOptions, Collation, CollationStrength, FindOneAndUpdateOptions, IndexOptions,
+        ReturnDocument,
+    },
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{info, warn};
@@ -31,6 +34,7 @@ use crate::{
 
 const READINESS_PING_CACHE_TTL: Duration = Duration::from_secs(1);
 pub const SYSTEM_LOCKS_COLLECTION: &str = "system_locks";
+pub const SYSTEM_METADATA_COLLECTION: &str = "system_metadata";
 const DISTRIBUTED_LOCK_TTL_SECS: i64 = 15;
 const DISTRIBUTED_LOCK_ACQUIRE_ATTEMPTS: usize = 60;
 const DISTRIBUTED_LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -81,52 +85,56 @@ impl DistributedMutex {
         };
 
         let owner = Uuid::new_v4().to_string();
+        let options = FindOneAndUpdateOptions::builder()
+            .upsert(true)
+            .return_document(ReturnDocument::After)
+            .max_time(Duration::from_secs(5))
+            .build();
         for _ in 0..DISTRIBUTED_LOCK_ACQUIRE_ATTEMPTS {
-            let now = BsonDateTime::now();
-            let expires_at = chrono_to_bson_dt(
-                Utc::now() + chrono::Duration::seconds(DISTRIBUTED_LOCK_TTL_SECS),
-            );
-
-            // Attempt atomic takeover of an expired lease first.
-            let takeover = coll
-                .update_one(
-                    doc! {
-                        "_id": self.lock_name,
-                        "expires_at": { "$lte": now },
-                    },
-                    doc! {
-                        "$set": {
-                            "owner": &owner,
-                            "expires_at": expires_at,
+            // Use a plain `_id` equality filter (MongoDB forbids `$expr` in upsert predicates)
+            // with an aggregation-pipeline update using server time (`$$NOW` / `$dateAdd`) so
+            // replica wall-clock skew cannot break mutual exclusion.
+            let is_acquirable = doc! { "$not": [{ "$gt": ["$expires_at", "$$NOW"] }] };
+            let lease_pipeline = vec![doc! {
+                "$set": {
+                    "owner": {
+                        "$cond": {
+                            "if": &is_acquirable,
+                            "then": &owner,
+                            "else": "$owner",
                         }
                     },
-                )
-                .await?;
-            if takeover.modified_count == 1 {
-                return Ok(DistributedMutexGuard {
-                    _local: local_guard,
-                    collection: Some(coll.clone()),
-                    lock_name: self.lock_name,
-                    owner: Some(owner),
-                });
-            }
+                    "expires_at": {
+                        "$cond": {
+                            "if": is_acquirable,
+                            "then": {
+                                "$dateAdd": {
+                                    "startDate": "$$NOW",
+                                    "unit": "second",
+                                    "amount": DISTRIBUTED_LOCK_TTL_SECS,
+                                }
+                            },
+                            "else": "$expires_at",
+                        }
+                    },
+                }
+            }];
 
-            // Otherwise attempt atomic insert of a new lease document.
             match coll
-                .insert_one(doc! {
-                    "_id": self.lock_name,
-                    "owner": &owner,
-                    "expires_at": expires_at,
-                })
+                .find_one_and_update(doc! { "_id": self.lock_name }, lease_pipeline)
+                .with_options(options.clone())
                 .await
             {
-                Ok(_) => {
+                Ok(Some(doc)) if doc.get_str("owner").ok() == Some(owner.as_str()) => {
                     return Ok(DistributedMutexGuard {
                         _local: local_guard,
                         collection: Some(coll.clone()),
                         lock_name: self.lock_name,
                         owner: Some(owner),
                     });
+                }
+                Ok(_) => {
+                    tokio::time::sleep(DISTRIBUTED_LOCK_RETRY_DELAY).await;
                 }
                 Err(err) if is_duplicate_key_error(&err) => {
                     tokio::time::sleep(DISTRIBUTED_LOCK_RETRY_DELAY).await;
@@ -190,6 +198,10 @@ fn is_duplicate_key_error(err: &mongodb::error::Error) -> bool {
 
 fn is_index_not_found_error(err: &mongodb::error::Error) -> bool {
     matches!(*err.kind, ErrorKind::Command(ref c) if c.code == 27)
+}
+
+fn is_index_options_conflict_error(err: &mongodb::error::Error) -> bool {
+    matches!(*err.kind, ErrorKind::Command(ref c) if c.code == 85 || c.code == 86)
 }
 
 #[derive(Clone)]
@@ -326,18 +338,46 @@ impl MongoDb {
 
         // Roles collection indexes
         let roles = self.database.collection::<Document>(ROLES_COLLECTION);
+        let role_name_unique_index = IndexModel::builder()
+            .keys(doc! { "name": 1 })
+            .options(
+                IndexOptions::builder()
+                    .unique(true)
+                    .collation(case_insensitive_collation())
+                    .name("role_name_unique".to_string())
+                    .build(),
+            )
+            .build();
+        if let Err(err) = roles.create_index(role_name_unique_index.clone()).await {
+            if is_index_options_conflict_error(&err) {
+                info!("Migrating roles.role_name_unique index to case-insensitive collation");
+                if let Err(drop_err) = roles.drop_index("role_name_unique").await
+                    && !is_index_not_found_error(&drop_err)
+                {
+                    return Err(drop_err.into());
+                }
+                roles
+                    .create_index(role_name_unique_index)
+                    .await
+                    .map_err(|create_err| {
+                        if is_duplicate_key_error(&create_err) {
+                            AppError::internal(
+                                "Cannot migrate roles.role_name_unique to case-insensitive collation because duplicate role names differing only by case exist; deduplicate the roles collection and restart",
+                            )
+                        } else {
+                            create_err.into()
+                        }
+                    })?;
+            } else if is_duplicate_key_error(&err) {
+                return Err(AppError::internal(
+                    "Cannot create case-insensitive roles.role_name_unique index because duplicate role names differing only by case exist; deduplicate the roles collection and restart",
+                ));
+            } else {
+                return Err(err.into());
+            }
+        }
         roles
             .create_indexes(vec![
-                IndexModel::builder()
-                    .keys(doc! { "name": 1 })
-                    .options(
-                        IndexOptions::builder()
-                            .unique(true)
-                            .collation(case_insensitive_collation())
-                            .name("role_name_unique".to_string())
-                            .build(),
-                    )
-                    .build(),
                 IndexModel::builder()
                     .keys(doc! { "permissions": 1 })
                     .options(

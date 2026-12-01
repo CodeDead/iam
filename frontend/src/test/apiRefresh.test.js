@@ -768,4 +768,240 @@ describe('API Token Refresh Concurrency & Session Expiry Handling', () => {
     expect(resolvePostLoginRedirect('/users?page=2', [])).toBe('/');
     expect(resolvePostLoginRedirect('/users?page=2', ['users.read'])).toBe('/users?page=2');
   });
+
+  it('blocks protocol-relative dot-segment and percent-encoding redirect bypasses', () => {
+    expect(resolvePostLoginRedirect('/.//evil.com', ['users.read'])).toBe('/');
+    expect(resolvePostLoginRedirect('/a/..//evil.com', ['users.read'])).toBe('/');
+    expect(resolvePostLoginRedirect('/%2e//evil.com', ['users.read'])).toBe('/');
+    expect(resolvePostLoginRedirect('/a/%2e%2e//evil.com', ['users.read'])).toBe('/');
+    expect(
+      resolvePostLoginRedirect({ pathname: '/', search: '..//evil.com' }, ['users.read'])
+    ).toBe('/');
+    expect(resolvePostLoginRedirect('/%6cogin', ['users.read'])).toBe('/');
+    expect(resolvePostLoginRedirect('/%75sers', [])).toBe('/');
+    expect(resolvePostLoginRedirect('/%75sers', ['users.read'])).toBe('/%75sers');
+    expect(resolvePostLoginRedirect('/%E0%A4%A', ['users.read'])).toBe('/');
+    expect(resolvePostLoginRedirect('/users', null)).toBe('/');
+  });
+
+  it('does not replay an in-flight 401 request under a different user after cross-tab login', async () => {
+    const channels = [];
+    class FakeBroadcastChannel {
+      constructor(name) {
+        this.name = name;
+        this.onmessage = null;
+        channels.push(this);
+      }
+      postMessage(data) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name && typeof ch.onmessage === 'function') {
+            ch.onmessage({ data });
+          }
+        }
+      }
+      close() {}
+    }
+
+    const originalBC = globalThis.BroadcastChannel;
+    globalThis.BroadcastChannel = FakeBroadcastChannel;
+    resetCrossTabSyncState();
+
+    const originalAdapter = apiClient.defaults.adapter;
+    const seenAuthHeaders = [];
+    const tabA = new FakeBroadcastChannel('codedead-iam-auth-sync');
+
+    try {
+      establishAuthSession({
+        accessToken: 'user-a-token',
+        csrfToken: 'user-a-csrf',
+        userId: 'user-a',
+      });
+
+      apiClient.defaults.adapter = vi.fn(async (config) => {
+        seenAuthHeaders.push(config.headers.Authorization);
+        if (seenAuthHeaders.length === 1) {
+          // User B signs in on another tab while User A's request is in flight.
+          tabA.postMessage({
+            type: 'AUTH_REFRESHED',
+            established: true,
+            sentAt: Date.now() + 10,
+            payload: {
+              access_token: 'user-b-token',
+              csrf_token: 'user-b-csrf',
+              user: { id: 'user-b', email: 'b@example.com', roles: [] },
+              permissions: ['users.delete'],
+            },
+          });
+          const err = new Error('Unauthorized');
+          err.config = config;
+          err.response = { status: 401, data: { success: false } };
+          throw err;
+        }
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          data: { success: true, data: {} },
+          config,
+        };
+      });
+
+      await expect(apiClient.delete('/users/victim')).rejects.toThrow('Unauthorized');
+      expect(seenAuthHeaders).toEqual(['Bearer user-a-token']);
+      expect(getAccessToken()).toBe('user-b-token');
+    } finally {
+      apiClient.defaults.adapter = originalAdapter;
+      globalThis.BroadcastChannel = originalBC;
+    }
+  });
+
+  it('processes AUTH_LOGGED_OUT even after a delayed AUTH_REFRESHED delivery or same-ms tick', () => {
+    const channels = [];
+    class FakeBroadcastChannel {
+      constructor(name) {
+        this.name = name;
+        this.onmessage = null;
+        channels.push(this);
+      }
+      postMessage(data) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name && typeof ch.onmessage === 'function') {
+            ch.onmessage({ data });
+          }
+        }
+      }
+      close() {}
+    }
+
+    const originalBC = globalThis.BroadcastChannel;
+    globalThis.BroadcastChannel = FakeBroadcastChannel;
+    resetCrossTabSyncState();
+    const onLoggedOut = vi.fn();
+    setSessionCallbacks({ onRefreshed: vi.fn(), onExpired: vi.fn(), onLoggedOut });
+
+    try {
+      const otherTab = new FakeBroadcastChannel('codedead-iam-auth-sync');
+      const loginSentAt = Date.now() - 50;
+      const logoutSentAt = loginSentAt + 20;
+
+      // Delayed delivery of AUTH_REFRESHED (sent 50ms ago, received now)
+      otherTab.postMessage({
+        type: 'AUTH_REFRESHED',
+        established: true,
+        sentAt: loginSentAt,
+        payload: {
+          access_token: 'delayed-token',
+          csrf_token: 'delayed-csrf',
+          user: { id: 'u1', email: 'u1@example.com', roles: [] },
+          permissions: [],
+        },
+      });
+      expect(getAccessToken()).toBe('delayed-token');
+
+      // AUTH_LOGGED_OUT sent 20ms after login (still older than Date.now()) must NOT be dropped
+      otherTab.postMessage({
+        type: 'AUTH_LOGGED_OUT',
+        sentAt: logoutSentAt,
+      });
+      expect(getAccessToken()).toBeNull();
+      expect(onLoggedOut).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.BroadcastChannel = originalBC;
+    }
+  });
+
+  it('falls back to executing logoutFn directly when Web Locks throws SecurityError', async () => {
+    const originalLocks = navigator.locks;
+    const secErr = new DOMException('Locks disallowed in opaque origin', 'SecurityError');
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: { request: vi.fn().mockRejectedValue(secErr) },
+    });
+
+    const logoutFn = vi.fn().mockResolvedValue(undefined);
+    setAuthTokens({ accessToken: 'active-token', csrfToken: 'csrf-1' });
+
+    try {
+      await coordinateLogout(logoutFn);
+      expect(logoutFn).toHaveBeenCalledTimes(1);
+      expect(getAccessToken()).toBeNull();
+    } finally {
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: originalLocks });
+    }
+  });
+
+  it('rejects AUTH_REFRESHED started at/before logout and prevents stale AUTH_REFRESH_FAILED from wiping a newer refresh', () => {
+    const channels = [];
+    class FakeBroadcastChannel {
+      constructor(name) {
+        this.name = name;
+        this.onmessage = null;
+        channels.push(this);
+      }
+      postMessage(data) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name && typeof ch.onmessage === 'function') {
+            ch.onmessage({ data });
+          }
+        }
+      }
+      close() {}
+    }
+
+    const originalBC = globalThis.BroadcastChannel;
+    globalThis.BroadcastChannel = FakeBroadcastChannel;
+    resetCrossTabSyncState();
+    const onRefreshed = vi.fn();
+    const onExpired = vi.fn();
+    setSessionCallbacks({ onRefreshed, onExpired });
+
+    try {
+      const otherTab = new FakeBroadcastChannel('codedead-iam-auth-sync');
+      const now = Date.now();
+
+      // 1. Tab A refreshes (started at now, completed at now + 50).
+      otherTab.postMessage({
+        type: 'AUTH_REFRESHED',
+        startedAt: now,
+        sentAt: now + 50,
+        payload: {
+          access_token: 'fresh-session-token',
+          csrf_token: 'fresh-csrf',
+          user: { id: 'u1', email: 'u1@example.com', roles: [] },
+          permissions: [],
+        },
+      });
+      expect(getAccessToken()).toBe('fresh-session-token');
+
+      // 2. An older refresh from Tab C (started at now - 10, failed at now + 60) must NOT wipe the newer session.
+      otherTab.postMessage({
+        type: 'AUTH_REFRESH_FAILED',
+        startedAt: now - 10,
+        sentAt: now + 60,
+      });
+      expect(getAccessToken()).toBe('fresh-session-token');
+      expect(onExpired).not.toHaveBeenCalled();
+
+      // 3. Logout at now + 70; a late AUTH_REFRESHED whose startedAt <= logout time must fail closed.
+      otherTab.postMessage({
+        type: 'AUTH_LOGGED_OUT',
+        sentAt: now + 70,
+      });
+      expect(getAccessToken()).toBeNull();
+
+      otherTab.postMessage({
+        type: 'AUTH_REFRESHED',
+        startedAt: now + 70,
+        sentAt: now + 90,
+        payload: {
+          access_token: 'resurrected-token',
+          csrf_token: 'resurrected-csrf',
+          user: { id: 'u1', email: 'u1@example.com', roles: [] },
+          permissions: [],
+        },
+      });
+      expect(getAccessToken()).toBeNull();
+    } finally {
+      globalThis.BroadcastChannel = originalBC;
+    }
+  });
 });

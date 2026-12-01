@@ -16,9 +16,9 @@ COPY public ./public
 COPY src ./src
 COPY security-headers.inc ./security-headers.inc
 
-RUN node .yarn/releases/yarn-4.19.0.cjs build && node -e ' \
+RUN node -e ' \
   const fs = require("fs"); \
-  const raw = (process.env.VITE_API_BASE_URL || "").trim(); \
+  const raw = (process.env.VITE_API_BASE_URL || "").replace(/^[ \t]+|[ \t]+$/g, ""); \
   let extra = ""; \
   if (raw) { \
     if (/[\x00-\x1f\x7f\s]/.test(raw)) { \
@@ -43,14 +43,14 @@ RUN node .yarn/releases/yarn-4.19.0.cjs build && node -e ' \
     throw new Error("Expected CSP connect-src directive not found in security-headers.inc"); \
   } \
   fs.writeFileSync("security-headers.rendered.inc", tpl.replace(needle, `connect-src '\''self'\''${extra};`)); \
-'
+' && node .yarn/releases/yarn-4.19.0.cjs build
 
 # ---- Runtime Stage (Non-Root Unprivileged Nginx) ----
 FROM nginxinc/nginx-unprivileged:stable-alpine AS runtime
 
-COPY --from=builder /app/security-headers.rendered.inc /etc/nginx/conf.d/security-headers.inc
-COPY nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=builder /app/dist /usr/share/nginx/html
+COPY --from=builder --chown=root:root --chmod=0644 /app/security-headers.rendered.inc /etc/nginx/conf.d/security-headers.inc
+COPY --chown=root:root --chmod=0644 nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=builder --chown=root:root /app/dist /usr/share/nginx/html
 
 USER 101
 

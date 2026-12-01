@@ -65,11 +65,12 @@ jobs:
       - name: Lint with Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Security audit Rust dependencies
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          cargo-lock-path: backend/Cargo.lock
+        # Ignore RUSTSEC-2023-0071 (transitive rsa crate via jsonwebtoken; backend uses EdDSA exclusively)
+        run: cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071
 
   test:
     name: Unit, API & MongoDB Integration Tests

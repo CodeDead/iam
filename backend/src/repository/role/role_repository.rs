@@ -40,6 +40,7 @@ pub trait RoleRepository: Send + Sync {
     async fn update_metadata(
         &self,
         id: ObjectId,
+        expected_version: u64,
         name: Option<String>,
         description: Option<String>,
         now: BsonDateTime,
@@ -47,6 +48,7 @@ pub trait RoleRepository: Send + Sync {
     async fn update_permissions(
         &self,
         id: ObjectId,
+        expected_version: u64,
         permissions: &[ObjectId],
         now: BsonDateTime,
     ) -> Result<Option<Role>, AppError>;
@@ -56,7 +58,7 @@ pub trait RoleRepository: Send + Sync {
         permissions: &[ObjectId],
         now: BsonDateTime,
     ) -> Result<bool, AppError>;
-    async fn delete(&self, id: ObjectId) -> Result<bool, AppError>;
+    async fn delete(&self, id: ObjectId, expected_version: u64) -> Result<bool, AppError>;
     async fn remove_permission_from_all_roles(
         &self,
         permission_id: ObjectId,
@@ -166,12 +168,22 @@ impl RoleRepository for MongoRoleRepository {
         let sort_dir = filter.sort_order.unwrap_or(SortOrder::Asc).as_mongo_dir();
         let limit = i64::try_from(filter.limit).unwrap_or(100);
 
-        let options = FindOptions::builder()
-            .skip(filter.skip)
-            .limit(limit)
-            .sort(doc! { sort_field: sort_dir })
-            .max_time(query_timeout)
-            .build();
+        let options = if sort_field == "name" {
+            FindOptions::builder()
+                .skip(filter.skip)
+                .limit(limit)
+                .sort(doc! { sort_field: sort_dir })
+                .collation(case_insensitive_collation())
+                .max_time(query_timeout)
+                .build()
+        } else {
+            FindOptions::builder()
+                .skip(filter.skip)
+                .limit(limit)
+                .sort(doc! { sort_field: sort_dir })
+                .max_time(query_timeout)
+                .build()
+        };
 
         let cursor = self.collection.find(query).with_options(options).await?;
         let items: Vec<Role> = cursor.try_collect().await?;
@@ -181,6 +193,7 @@ impl RoleRepository for MongoRoleRepository {
     async fn update_metadata(
         &self,
         id: ObjectId,
+        expected_version: u64,
         name: Option<String>,
         description: Option<String>,
         now: BsonDateTime,
@@ -197,7 +210,13 @@ impl RoleRepository for MongoRoleRepository {
             .build();
         let updated = self
             .collection
-            .find_one_and_update(doc! { "_id": id }, doc! { "$set": set_doc })
+            .find_one_and_update(
+                versioned_id_filter(id, expected_version, None),
+                doc! {
+                    "$set": set_doc,
+                    "$inc": { "version": 1_i64 },
+                },
+            )
             .with_options(options)
             .await?;
         Ok(updated)
@@ -206,6 +225,7 @@ impl RoleRepository for MongoRoleRepository {
     async fn update_permissions(
         &self,
         id: ObjectId,
+        expected_version: u64,
         permissions: &[ObjectId],
         now: BsonDateTime,
     ) -> Result<Option<Role>, AppError> {
@@ -215,12 +235,13 @@ impl RoleRepository for MongoRoleRepository {
         let updated = self
             .collection
             .find_one_and_update(
-                doc! { "_id": id },
+                versioned_id_filter(id, expected_version, None),
                 doc! {
                     "$set": {
                         "permissions": permissions,
                         "updated_at": now,
-                    }
+                    },
+                    "$inc": { "version": 1_i64 },
                 },
             )
             .with_options(options)
@@ -244,16 +265,17 @@ impl RoleRepository for MongoRoleRepository {
                 doc! {
                     "$addToSet": { "permissions": { "$each": permissions } },
                     "$set": { "updated_at": now },
+                    "$inc": { "version": 1_i64 },
                 },
             )
             .await?;
         Ok(res.matched_count > 0)
     }
 
-    async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
+    async fn delete(&self, id: ObjectId, expected_version: u64) -> Result<bool, AppError> {
         let res = self
             .collection
-            .delete_one(doc! { "_id": id, "is_system": false })
+            .delete_one(versioned_id_filter(id, expected_version, Some(false)))
             .await?;
         Ok(res.deleted_count > 0)
     }
@@ -267,7 +289,8 @@ impl RoleRepository for MongoRoleRepository {
                 doc! { "permissions": permission_id },
                 doc! {
                     "$pull": { "permissions": permission_id },
-                    "$set": { "updated_at": BsonDateTime::now() }
+                    "$set": { "updated_at": BsonDateTime::now() },
+                    "$inc": { "version": 1_i64 },
                 },
             )
             .await?;
@@ -295,4 +318,30 @@ impl RoleRepository for MongoRoleRepository {
             .with_options(opts)
             .await?)
     }
+}
+
+pub(crate) fn versioned_id_filter(
+    id: ObjectId,
+    expected_version: u64,
+    is_system: Option<bool>,
+) -> Document {
+    let expected_i64 = i64::try_from(expected_version).unwrap_or(i64::MAX);
+    let mut filter = if expected_version == 0 {
+        doc! {
+            "_id": id,
+            "$or": [
+                { "version": expected_i64 },
+                { "version": { "$exists": false } },
+            ],
+        }
+    } else {
+        doc! {
+            "_id": id,
+            "version": expected_i64,
+        }
+    };
+    if let Some(flag) = is_system {
+        filter.insert("is_system", flag);
+    }
+    filter
 }

@@ -515,3 +515,98 @@ async fn user_create_checks_default_user_role_permissions_against_actor() {
     let err_body: Value = test::read_body_json(escalate_default).await;
     assert_eq!(err_body["error"]["code"], "PRIVILEGE_ESCALATION_DENIED");
 }
+
+#[actix_web::test]
+async fn require_email_verification_enforces_pending_status_on_admin_create_and_unverify() {
+    let mut base = create_test_app_state().await.unwrap();
+    let mut settings = (*base.settings).clone();
+    settings.app.require_email_verification = true;
+    base.settings = std::sync::Arc::new(settings);
+    let state = auth_backend::app::AppState::from_repositories(
+        base.settings,
+        None,
+        base.jwt_service,
+        base.user_repo,
+        base.role_repo,
+        base.permission_repo,
+        base.refresh_token_repo,
+        base.organisation_repo,
+        base.audit_repo,
+    );
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let (sa_token, _) = login_as!(app, "superadmin@test.local", "SuperAdmin123!");
+
+    // Omitted status + email_verified=false defaults to pending_verification when verification is required.
+    let created_unverified = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "first_name": "Pending",
+                "last_name": "User",
+                "email": "pending-admin-created@test.local",
+                "password": "StrongPassword123!"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(created_unverified.status(), StatusCode::CREATED);
+    let created_body: Value = test::read_body_json(created_unverified).await;
+    assert_eq!(created_body["data"]["status"], "pending_verification");
+
+    // Creating a verified user defaults to active, and clearing email_verified transitions back to pending_verification and revokes sessions.
+    let created_verified = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/users")
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({
+                "first_name": "Verified",
+                "last_name": "User",
+                "email": "verified-admin-created@test.local",
+                "password": "StrongPassword123!",
+                "email_verified": true
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(created_verified.status(), StatusCode::CREATED);
+    let verified_body: Value = test::read_body_json(created_verified).await;
+    assert_eq!(verified_body["data"]["status"], "active");
+    let verified_id = verified_body["data"]["id"].as_str().unwrap().to_string();
+
+    let (user_token, _) = login_as!(
+        app,
+        "verified-admin-created@test.local",
+        "StrongPassword123!"
+    );
+
+    let unverify = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/api/v1/users/{verified_id}"))
+            .insert_header(("Authorization", format!("Bearer {sa_token}")))
+            .set_json(json!({ "email_verified": false }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(unverify.status(), StatusCode::OK);
+    let unverify_body: Value = test::read_body_json(unverify).await;
+    assert_eq!(unverify_body["data"]["status"], "pending_verification");
+
+    // Active access token must now be rejected.
+    let me_after = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header(("Authorization", format!("Bearer {user_token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(me_after.status(), StatusCode::UNAUTHORIZED);
+}

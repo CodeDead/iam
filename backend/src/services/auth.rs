@@ -739,6 +739,14 @@ impl AuthService {
                     "Refresh token is invalid",
                 ));
             };
+            // If the token is still active (unrevoked and unreplaced), the rotation aborted due to
+            // a transient conflict/failover rather than replay — never trigger false breach remediation.
+            if !latest_token.is_revoked() && latest_token.replaced_by_hash.is_none() {
+                return Err(AppError::service_unavailable(
+                    "REFRESH_CONFLICT",
+                    "Authentication refresh encountered a transient conflict; please retry",
+                ));
+            }
             if latest_token.replaced_by_hash.is_none()
                 && let Some(expected_tv) = latest_token.token_version
             {
@@ -957,30 +965,32 @@ impl AuthService {
                     self.refresh_token_repo
                         .delete_family(&stored.family_id)
                         .await?;
-                    let user_email = self
-                        .user_repo
-                        .find_by_id(stored.user_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|u| u.email);
-                    let label = user_email
-                        .clone()
-                        .unwrap_or_else(|| stored.user_id.to_hex());
-                    self.audit_service
-                        .record(
-                            AuditEvent::system(
-                                "auth.logout",
-                                "auth",
-                                format!("User '{label}' signed out"),
+                    if !stored.is_revoked() {
+                        let user_email = self
+                            .user_repo
+                            .find_by_id(stored.user_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|u| u.email);
+                        let label = user_email
+                            .clone()
+                            .unwrap_or_else(|| stored.user_id.to_hex());
+                        self.audit_service
+                            .record(
+                                AuditEvent::system(
+                                    "auth.logout",
+                                    "auth",
+                                    format!("User '{label}' signed out"),
+                                )
+                                .with_actor(Some(stored.user_id), user_email)
+                                .with_resource(stored.user_id.to_hex(), label)
+                                .with_details(json!({
+                                    "transport": stored.transport.as_str(),
+                                })),
                             )
-                            .with_actor(Some(stored.user_id), user_email)
-                            .with_resource(stored.user_id.to_hex(), label)
-                            .with_details(json!({
-                                "transport": stored.transport.as_str(),
-                            })),
-                        )
-                        .await;
+                            .await;
+                    }
                 }
             }
         }

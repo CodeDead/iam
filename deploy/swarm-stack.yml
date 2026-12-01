@@ -12,7 +12,13 @@ version: "3.8"
 services:
   backend:
     image: ${BACKEND_IMAGE}
+    user: "10001:10001"
     read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - type: tmpfs
         target: /tmp
@@ -78,7 +84,8 @@ services:
       TRUST_CF_CONNECTING_IP: ${TRUST_CF_CONNECTING_IP:-false}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7}
       # OpenAPI / Swagger UI is disabled by default in production.
-      # If enabled, also add PathPrefix(`/swagger-ui`) to the Traefik router rule behind proxy auth.
+      # WARNING: Enabling ENABLE_SWAGGER_UI=true immediately exposes /api/v1/openapi.json via the
+      # PathPrefix(`/api/`) router below; restrict both /api/v1/openapi.json and /swagger-ui behind proxy auth if enabled.
       ENABLE_SWAGGER_UI: ${ENABLE_SWAGGER_UI:-false}
       REQUIRE_EMAIL_VERIFICATION: ${REQUIRE_EMAIL_VERIFICATION:-false}
       # Automatically expire audit_logs older than N days (0 drops/disables TTL index).
@@ -129,10 +136,19 @@ services:
         - traefik.http.middlewares.codedead-api-hsts.headers.stsSeconds=31536000
         - traefik.http.middlewares.codedead-api-hsts.headers.stsIncludeSubdomains=true
         - traefik.http.services.codedead-api.loadbalancer.server.port=8080
+        - traefik.http.services.codedead-api.loadbalancer.healthcheck.path=/health/ready
+        - traefik.http.services.codedead-api.loadbalancer.healthcheck.interval=10s
+        - traefik.http.services.codedead-api.loadbalancer.healthcheck.timeout=3s
 
   frontend:
     image: ${FRONTEND_IMAGE}
+    user: "101:101"
     read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - type: tmpfs
         target: /tmp

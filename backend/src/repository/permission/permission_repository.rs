@@ -12,7 +12,9 @@ use mongodb::{
 
 use crate::{
     common::{errors::AppError, pagination::SortOrder},
-    repository::permission::dao::permission::Permission,
+    repository::{
+        permission::dao::permission::Permission, role::role_repository::versioned_id_filter,
+    },
 };
 
 pub const PERMISSIONS_COLLECTION: &str = "permissions";
@@ -35,16 +37,18 @@ pub trait PermissionRepository: Send + Sync {
     async fn find_by_name(&self, name: &str) -> Result<Option<Permission>, AppError>;
     async fn find_all(&self, filter: &PermissionFilter)
     -> Result<(Vec<Permission>, u64), AppError>;
+    #[allow(clippy::too_many_arguments)]
     async fn update_fields(
         &self,
         id: ObjectId,
+        expected_version: u64,
         name: &str,
         resource: &str,
         action: &str,
         description: &str,
         now: BsonDateTime,
     ) -> Result<Option<Permission>, AppError>;
-    async fn delete(&self, id: ObjectId) -> Result<bool, AppError>;
+    async fn delete(&self, id: ObjectId, expected_version: u64) -> Result<bool, AppError>;
     async fn count_all(&self) -> Result<u64, AppError>;
     async fn count_by_system(&self, is_system: bool) -> Result<u64, AppError>;
     async fn count_by_resource(&self) -> Result<Vec<(String, u64)>, AppError>;
@@ -144,6 +148,7 @@ impl PermissionRepository for MongoPermissionRepository {
     async fn update_fields(
         &self,
         id: ObjectId,
+        expected_version: u64,
         name: &str,
         resource: &str,
         action: &str,
@@ -156,7 +161,7 @@ impl PermissionRepository for MongoPermissionRepository {
         let updated = self
             .collection
             .find_one_and_update(
-                doc! { "_id": id, "is_system": false },
+                versioned_id_filter(id, expected_version, Some(false)),
                 doc! {
                     "$set": {
                         "name": name,
@@ -164,7 +169,8 @@ impl PermissionRepository for MongoPermissionRepository {
                         "action": action,
                         "description": description,
                         "updated_at": now,
-                    }
+                    },
+                    "$inc": { "version": 1_i64 },
                 },
             )
             .with_options(options)
@@ -172,10 +178,10 @@ impl PermissionRepository for MongoPermissionRepository {
         Ok(updated)
     }
 
-    async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
+    async fn delete(&self, id: ObjectId, expected_version: u64) -> Result<bool, AppError> {
         let res = self
             .collection
-            .delete_one(doc! { "_id": id, "is_system": false })
+            .delete_one(versioned_id_filter(id, expected_version, Some(false)))
             .await?;
         Ok(res.deleted_count > 0)
     }

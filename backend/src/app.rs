@@ -71,7 +71,13 @@ impl AppState {
         organisation_repo: Arc<dyn OrganisationRepository>,
         audit_repo: Arc<dyn AuditLogRepository>,
     ) -> Self {
-        let permission_cache = PermissionCache::new(settings.app.permission_cache_ttl_seconds);
+        let permission_cache = match mongodb.as_ref() {
+            Some(db) => PermissionCache::with_mongodb(
+                settings.app.permission_cache_ttl_seconds,
+                &db.database,
+            ),
+            None => PermissionCache::new(settings.app.permission_cache_ttl_seconds),
+        };
         let proxy_trust = ProxyTrustConfig::from_settings(&settings.rate_limit);
         let auth_limiter = RateLimitMiddleware::per_minute(
             settings.rate_limit.enabled,
@@ -111,6 +117,10 @@ impl AppState {
             Some(db) => DistributedMutex::with_mongodb("super_admin_mutation", &db.database),
             None => DistributedMutex::in_process("super_admin_mutation"),
         };
+        let org_owner_delete_lock = match mongodb.as_ref() {
+            Some(db) => DistributedMutex::with_mongodb("org_owner_account_delete", &db.database),
+            None => DistributedMutex::in_process("org_owner_account_delete"),
+        };
 
         let user_service = UserService::new(
             Arc::clone(&user_repo),
@@ -122,7 +132,8 @@ impl AppState {
             audit_service.clone(),
             settings.app.require_email_verification,
         )
-        .with_super_admin_lock(super_admin_lock.clone());
+        .with_super_admin_lock(super_admin_lock.clone())
+        .with_org_owner_delete_lock(org_owner_delete_lock.clone());
 
         let role_service = RoleService::new(
             Arc::clone(&role_repo),
@@ -155,7 +166,8 @@ impl AppState {
             permission_cache.clone(),
             audit_service.clone(),
         )
-        .with_super_admin_lock(super_admin_lock);
+        .with_super_admin_lock(super_admin_lock)
+        .with_org_owner_delete_lock(org_owner_delete_lock);
 
         let dashboard_service = DashboardService::new(
             Arc::clone(&user_repo),

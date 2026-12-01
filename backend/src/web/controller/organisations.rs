@@ -71,10 +71,11 @@ pub async fn list_organisations(
     request_body = CreateOrganisationRequest,
     responses(
         (status = 201, description = "Organisation created", body = ApiResponse<OrganisationResponse>),
-        (status = 403, description = "Privilege escalation denied"),
-        (status = 404, description = "Initial owner or member not found"),
-        (status = 409, description = "Organisation already exists or self-service limit reached"),
-        (status = 422, description = "Validation error or inactive initial owner")
+        (status = 403, description = "Privilege escalation denied", body = ErrorResponse),
+        (status = 404, description = "Initial owner or member not found", body = ErrorResponse),
+        (status = 409, description = "Organisation already exists or self-service limit reached", body = ErrorResponse),
+        (status = 422, description = "Validation error or inactive initial owner", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn create_organisation(
@@ -250,9 +251,10 @@ pub async fn update_organisation_member(
     ),
     responses(
         (status = 200, description = "Member removed from organisation", body = ApiResponse<OrganisationResponse>),
-        (status = 403, description = "Not authorized to remove this member"),
-        (status = 404, description = "Organisation or member not found"),
-        (status = 409, description = "Cannot remove last active owner or concurrent modification")
+        (status = 403, description = "Not authorized to remove this member", body = ErrorResponse),
+        (status = 404, description = "Organisation or member not found", body = ErrorResponse),
+        (status = 409, description = "Cannot remove last active owner or concurrent modification", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     )
 )]
 pub async fn remove_organisation_member(

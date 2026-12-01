@@ -650,6 +650,7 @@ impl RoleRepository for InMemoryRoleRepository {
     async fn update_metadata(
         &self,
         id: ObjectId,
+        expected_version: u64,
         name: Option<String>,
         description: Option<String>,
         now: BsonDateTime,
@@ -668,12 +669,16 @@ impl RoleRepository for InMemoryRoleRepository {
         let Some(role) = guard.get_mut(&id) else {
             return Ok(None);
         };
+        if role.version != expected_version {
+            return Ok(None);
+        }
         if let Some(name) = name {
             role.name = name;
         }
         if let Some(description) = description {
             role.description = description;
         }
+        role.version = role.version.saturating_add(1);
         role.updated_at = now;
         Ok(Some(role.clone()))
     }
@@ -681,6 +686,7 @@ impl RoleRepository for InMemoryRoleRepository {
     async fn update_permissions(
         &self,
         id: ObjectId,
+        expected_version: u64,
         permissions: &[ObjectId],
         now: BsonDateTime,
     ) -> Result<Option<Role>, AppError> {
@@ -688,7 +694,11 @@ impl RoleRepository for InMemoryRoleRepository {
         let Some(role) = guard.get_mut(&id) else {
             return Ok(None);
         };
+        if role.version != expected_version {
+            return Ok(None);
+        }
         role.permissions = permissions.to_vec();
+        role.version = role.version.saturating_add(1);
         role.updated_at = now;
         Ok(Some(role.clone()))
     }
@@ -708,13 +718,17 @@ impl RoleRepository for InMemoryRoleRepository {
                 role.permissions.push(perm_id);
             }
         }
+        role.version = role.version.saturating_add(1);
         role.updated_at = now;
         Ok(true)
     }
 
-    async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
+    async fn delete(&self, id: ObjectId, expected_version: u64) -> Result<bool, AppError> {
         let mut guard = self.roles.write().await;
-        if guard.get(&id).is_some_and(|r| !r.is_system) {
+        if guard
+            .get(&id)
+            .is_some_and(|r| !r.is_system && r.version == expected_version)
+        {
             guard.remove(&id);
             return Ok(true);
         }
@@ -731,6 +745,7 @@ impl RoleRepository for InMemoryRoleRepository {
             let before = role.permissions.len();
             role.permissions.retain(|p| *p != permission_id);
             if role.permissions.len() != before {
+                role.version = role.version.saturating_add(1);
                 role.updated_at = now;
             }
         }
@@ -848,6 +863,7 @@ impl PermissionRepository for InMemoryPermissionRepository {
     async fn update_fields(
         &self,
         id: ObjectId,
+        expected_version: u64,
         name: &str,
         resource: &str,
         action: &str,
@@ -864,20 +880,24 @@ impl PermissionRepository for InMemoryPermissionRepository {
         let Some(perm) = guard.get_mut(&id) else {
             return Ok(None);
         };
-        if perm.is_system {
+        if perm.is_system || perm.version != expected_version {
             return Ok(None);
         }
         perm.name = name.to_string();
         perm.resource = resource.to_string();
         perm.action = action.to_string();
         perm.description = description.to_string();
+        perm.version = perm.version.saturating_add(1);
         perm.updated_at = now;
         Ok(Some(perm.clone()))
     }
 
-    async fn delete(&self, id: ObjectId) -> Result<bool, AppError> {
+    async fn delete(&self, id: ObjectId, expected_version: u64) -> Result<bool, AppError> {
         let mut guard = self.permissions.write().await;
-        if guard.get(&id).is_some_and(|p| !p.is_system) {
+        if guard
+            .get(&id)
+            .is_some_and(|p| !p.is_system && p.version == expected_version)
+        {
             guard.remove(&id);
             return Ok(true);
         }

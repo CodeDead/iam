@@ -58,6 +58,7 @@ pub struct UserService {
     audit_service: AuditService,
     require_email_verification: bool,
     super_admin_lock: DistributedMutex,
+    org_owner_delete_lock: DistributedMutex,
 }
 
 impl UserService {
@@ -82,11 +83,17 @@ impl UserService {
             audit_service,
             require_email_verification,
             super_admin_lock: DistributedMutex::in_process("super_admin_mutation"),
+            org_owner_delete_lock: DistributedMutex::in_process("org_owner_account_delete"),
         }
     }
 
     pub fn with_super_admin_lock(mut self, lock: DistributedMutex) -> Self {
         self.super_admin_lock = lock;
+        self
+    }
+
+    pub fn with_org_owner_delete_lock(mut self, lock: DistributedMutex) -> Self {
+        self.org_owner_delete_lock = lock;
         self
     }
 
@@ -188,23 +195,50 @@ impl UserService {
 
         let password_hash = hash_password(req.password).await?;
 
-        // Re-validate role existence and actor privilege bounds after Argon2id completes so
-        // concurrent role edits/deletions during hashing cannot escalate privileges.
+        // Re-fetch the actor and re-validate role existence and privilege bounds after Argon2id
+        // completes so concurrent demotions/disables or role edits during hashing cannot escalate.
+        let fresh_actor_access = self.resolve_fresh_actor_access(actor).await?;
+        if !fresh_actor_access.permissions.contains("users.create") {
+            return Err(AppError::forbidden(
+                "INSUFFICIENT_PERMISSIONS",
+                "You do not have permission to perform this operation",
+            ));
+        }
         let assigned_roles = if req.role_ids.is_empty() {
             let default_role = self
                 .role_repo
                 .find_by_name(ROLE_USER)
                 .await?
                 .ok_or_else(|| AppError::internal("Default 'User' role not found"))?;
-            self.ensure_actor_can_assign_roles(actor, std::slice::from_ref(&default_role))
-                .await?;
+            self.ensure_access_can_assign_roles(
+                &fresh_actor_access,
+                std::slice::from_ref(&default_role),
+            )
+            .await?;
             vec![default_role]
         } else {
+            if !fresh_actor_access
+                .permissions
+                .contains("users.assign_roles")
+            {
+                return Err(AppError::forbidden(
+                    "INSUFFICIENT_PERMISSIONS",
+                    "You do not have permission to perform this operation",
+                ));
+            }
             let roles = self.resolve_and_validate_roles(&req.role_ids).await?;
-            self.ensure_actor_can_assign_roles(actor, &roles).await?;
+            self.ensure_access_can_assign_roles(&fresh_actor_access, &roles)
+                .await?;
             roles
         };
         let now = BsonDateTime::now();
+        let email_verified = req.email_verified.unwrap_or(false);
+        let default_status = if self.require_email_verification && !email_verified {
+            AccountStatus::PendingVerification
+        } else {
+            AccountStatus::Active
+        };
+        let status = req.status.unwrap_or(default_status);
 
         let user = User {
             id: ObjectId::new(),
@@ -212,8 +246,8 @@ impl UserService {
             last_name: req.last_name.trim().to_string(),
             email,
             password_hash,
-            status: req.status.unwrap_or(AccountStatus::Active),
-            email_verified: req.email_verified.unwrap_or(false),
+            status,
+            email_verified,
             roles: assigned_roles.iter().map(|r| r.id).collect(),
             token_version: 1,
             failed_login_attempts: 0,
@@ -258,8 +292,9 @@ impl UserService {
 
         let user_id = parse_object_id(id)?;
         let user = self.find_user_or_not_found(user_id).await?;
+        let actor_access = self.resolve_fresh_actor_access(actor).await?;
 
-        if !actor.is_super_admin && self.user_has_super_admin_role(&user).await? {
+        if !actor_access.is_super_admin && self.user_has_super_admin_role(&user).await? {
             return Err(AppError::forbidden(
                 "PRIVILEGE_ESCALATION_DENIED",
                 "Only a Super Administrator can modify a Super Administrator account",
@@ -273,7 +308,7 @@ impl UserService {
         let next_email = if let Some(email) = req.email {
             let normalized = normalize_email(&email);
             if normalized != user.email {
-                if actor.user_id == user_id && !actor.is_super_admin {
+                if actor.user_id == user_id && !actor_access.is_super_admin {
                     return Err(AppError::forbidden(
                         "SELF_EMAIL_CHANGE_FORBIDDEN",
                         "Use the profile endpoint with current password confirmation to change your own email address",
@@ -295,7 +330,7 @@ impl UserService {
         let email_changed = next_email.is_some();
 
         if actor.user_id == user_id
-            && !actor.is_super_admin
+            && !actor_access.is_super_admin
             && req.email_verified == Some(true)
             && (!user.email_verified || email_changed)
         {
@@ -311,47 +346,64 @@ impl UserService {
         } else {
             req.email_verified
         };
-        let transition_to_pending = email_changed
-            && self.require_email_verification
-            && !next_email_verified.unwrap_or(false)
-            && user.status == AccountStatus::Active;
-        let next_status = transition_to_pending.then_some(AccountStatus::PendingVerification);
+        let unverified_transition = self.require_email_verification
+            && next_email_verified == Some(false)
+            && (email_changed || user.email_verified);
+        let transition_to_pending = unverified_transition && user.status == AccountStatus::Active;
+        let revoke_sessions = email_changed || transition_to_pending;
         let profile_updated = req.profile.is_some();
         let next_profile = req.profile.map(|p| p.into_patch());
 
-        let sa_guard = if transition_to_pending {
+        let update_result = if transition_to_pending {
             let guard = self.super_admin_lock.acquire().await?;
-            let fresh_user = self.find_user_or_not_found(user_id).await?;
-            if self.user_has_super_admin_role(&fresh_user).await?
-                && fresh_user.status == AccountStatus::Active
-            {
-                self.ensure_not_last_active_super_admin().await?;
+            let guarded_result = async {
+                let fresh_user = self.find_user_or_not_found(user_id).await?;
+                self.ensure_actor_can_manage_target(actor, &fresh_user)
+                    .await?;
+                // Recompute pending transition from fresh status so concurrent disables/suspensions
+                // are never overwritten back to PendingVerification.
+                let fresh_next_status = (fresh_user.status == AccountStatus::Active)
+                    .then_some(AccountStatus::PendingVerification);
+                if fresh_next_status.is_some()
+                    && self.user_has_super_admin_role(&fresh_user).await?
+                {
+                    self.ensure_not_last_active_super_admin().await?;
+                }
+                self.user_repo
+                    .update_admin_fields(
+                        user_id,
+                        next_first_name,
+                        next_last_name,
+                        next_email,
+                        next_email_verified,
+                        fresh_next_status,
+                        revoke_sessions,
+                        next_profile,
+                        BsonDateTime::now(),
+                    )
+                    .await
             }
-            Some(guard)
-        } else {
-            None
-        };
-
-        let update_result = self
-            .user_repo
-            .update_admin_fields(
-                user_id,
-                next_first_name,
-                next_last_name,
-                next_email,
-                next_email_verified,
-                next_status,
-                email_changed,
-                next_profile,
-                BsonDateTime::now(),
-            )
             .await;
-        if let Some(guard) = sa_guard {
             guard.release().await;
-        }
+            guarded_result
+        } else {
+            self.user_repo
+                .update_admin_fields(
+                    user_id,
+                    next_first_name,
+                    next_last_name,
+                    next_email,
+                    next_email_verified,
+                    None,
+                    revoke_sessions,
+                    next_profile,
+                    BsonDateTime::now(),
+                )
+                .await
+        };
         let updated = update_result?
             .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
-        if email_changed {
+        if revoke_sessions {
             if let Err(err) = self
                 .refresh_token_repo
                 .revoke_all_for_user(updated.id)
@@ -360,7 +412,7 @@ impl UserService {
                 warn!(
                     user_id = %updated.id,
                     error = %err,
-                    "Best-effort refresh token revocation failed after admin user email change"
+                    "Best-effort refresh token revocation failed after admin user update"
                 );
             }
             self.permission_cache.invalidate_user(updated.id).await;
@@ -406,9 +458,10 @@ impl UserService {
         }
 
         let user = self.find_user_or_not_found(target_id).await?;
+        let actor_access = self.resolve_fresh_actor_access(actor).await?;
         let target_is_super_admin = self.user_has_super_admin_role(&user).await?;
 
-        if target_is_super_admin && !actor.is_super_admin {
+        if target_is_super_admin && !actor_access.is_super_admin {
             return Err(AppError::forbidden(
                 "PRIVILEGE_ESCALATION_DENIED",
                 "Only a Super Administrator can change the status of a Super Administrator",
@@ -416,38 +469,40 @@ impl UserService {
         }
         self.ensure_actor_can_manage_target(actor, &user).await?;
 
-        let sa_guard = if req.status != AccountStatus::Active {
-            let guard = self.super_admin_lock.acquire().await?;
-            let fresh_user = self.find_user_or_not_found(target_id).await?;
-            let fresh_is_sa = self.user_has_super_admin_role(&fresh_user).await?;
-            if fresh_is_sa && !actor.is_super_admin {
-                return Err(AppError::forbidden(
-                    "PRIVILEGE_ESCALATION_DENIED",
-                    "Only a Super Administrator can change the status of a Super Administrator",
-                ));
-            }
-            if fresh_is_sa && fresh_user.status == AccountStatus::Active {
-                self.ensure_not_last_active_super_admin().await?;
-            }
-            Some(guard)
-        } else {
-            None
-        };
-
         let previous_status = user.status;
         let bump_token_version = req.status != AccountStatus::Active;
-        let update_result = self
-            .user_repo
-            .update_status(
-                target_id,
-                req.status,
-                bump_token_version,
-                BsonDateTime::now(),
-            )
+        let update_result = if req.status != AccountStatus::Active {
+            let guard = self.super_admin_lock.acquire().await?;
+            let guarded_result = async {
+                let fresh_user = self.find_user_or_not_found(target_id).await?;
+                self.ensure_actor_can_manage_target(actor, &fresh_user)
+                    .await?;
+                let fresh_is_sa = self.user_has_super_admin_role(&fresh_user).await?;
+                if fresh_is_sa && fresh_user.status == AccountStatus::Active {
+                    self.ensure_not_last_active_super_admin().await?;
+                }
+                self.user_repo
+                    .update_status(
+                        target_id,
+                        req.status,
+                        bump_token_version,
+                        BsonDateTime::now(),
+                    )
+                    .await
+            }
             .await;
-        if let Some(guard) = sa_guard {
             guard.release().await;
-        }
+            guarded_result
+        } else {
+            self.user_repo
+                .update_status(
+                    target_id,
+                    req.status,
+                    bump_token_version,
+                    BsonDateTime::now(),
+                )
+                .await
+        };
         let updated = update_result?
             .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
         if req.status != AccountStatus::Active {
@@ -501,9 +556,10 @@ impl UserService {
         }
 
         let user = self.find_user_or_not_found(target_id).await?;
+        let actor_access = self.resolve_fresh_actor_access(actor).await?;
         let target_is_super_admin = self.user_has_super_admin_role(&user).await?;
 
-        if target_is_super_admin && !actor.is_super_admin {
+        if target_is_super_admin && !actor_access.is_super_admin {
             return Err(AppError::forbidden(
                 "PRIVILEGE_ESCALATION_DENIED",
                 "Only a Super Administrator can delete a Super Administrator",
@@ -511,27 +567,43 @@ impl UserService {
         }
         self.ensure_actor_can_manage_target(actor, &user).await?;
 
+        let owns_organisations = self
+            .organisation_repo
+            .count_active_owned_by_user(target_id)
+            .await?
+            > 0;
+
+        // Always acquire super_admin_lock before org_owner_delete_lock to guarantee deadlock freedom.
         let sa_guard = self.super_admin_lock.acquire().await?;
         let delete_result = async {
-            let fresh_user = self.find_user_or_not_found(target_id).await?;
-            let fresh_is_sa = self.user_has_super_admin_role(&fresh_user).await?;
-            if fresh_is_sa && !actor.is_super_admin {
-                return Err(AppError::forbidden(
-                    "PRIVILEGE_ESCALATION_DENIED",
-                    "Only a Super Administrator can delete a Super Administrator",
-                ));
+            let org_guard = if owns_organisations {
+                Some(self.org_owner_delete_lock.acquire().await?)
+            } else {
+                None
+            };
+            let inner_result = async {
+                let fresh_user = self.find_user_or_not_found(target_id).await?;
+                self.ensure_actor_can_manage_target(actor, &fresh_user)
+                    .await?;
+                let fresh_is_sa = self.user_has_super_admin_role(&fresh_user).await?;
+                if fresh_is_sa && fresh_user.status == AccountStatus::Active {
+                    self.ensure_not_last_active_super_admin().await?;
+                }
+                if owns_organisations {
+                    validate_user_memberships_for_account_delete(
+                        &self.organisation_repo,
+                        &self.user_repo,
+                        target_id,
+                    )
+                    .await?;
+                }
+                self.user_repo.delete(target_id).await
             }
-            if fresh_is_sa && fresh_user.status == AccountStatus::Active {
-                self.ensure_not_last_active_super_admin().await?;
+            .await;
+            if let Some(guard) = org_guard {
+                guard.release().await;
             }
-
-            validate_user_memberships_for_account_delete(
-                &self.organisation_repo,
-                &self.user_repo,
-                target_id,
-            )
-            .await?;
-            self.user_repo.delete(target_id).await
+            inner_result
         }
         .await;
         sa_guard.release().await;
@@ -539,17 +611,30 @@ impl UserService {
         if !deleted {
             return Err(AppError::not_found("USER_NOT_FOUND", "User not found"));
         }
-        finalize_user_memberships_on_account_delete(
+        // User document is already deleted; run post-delete cleanup best-effort so cache
+        // invalidation and audit logging are never skipped on transient downstream errors.
+        if let Err(err) = finalize_user_memberships_on_account_delete(
             &self.organisation_repo,
             &self.user_repo,
             &self.audit_service,
             actor,
             target_id,
         )
-        .await?;
-        self.refresh_token_repo
-            .delete_all_for_user(target_id)
-            .await?;
+        .await
+        {
+            warn!(
+                user_id = %target_id,
+                error = %err,
+                "Best-effort organisation membership finalization failed after admin user deletion"
+            );
+        }
+        if let Err(err) = self.refresh_token_repo.delete_all_for_user(target_id).await {
+            warn!(
+                user_id = %target_id,
+                error = %err,
+                "Best-effort refresh token deletion failed after admin user deletion"
+            );
+        }
         self.permission_cache.invalidate_user(target_id).await;
         self.audit_service
             .record(
@@ -587,7 +672,10 @@ impl UserService {
         validate_dto(&req)?;
 
         let target_id = parse_object_id(id)?;
-        if actor.user_id == target_id && !actor.has_permission("users.manage_self_roles") {
+        let actor_access = self.resolve_fresh_actor_access(actor).await?;
+        if actor.user_id == target_id
+            && !actor_access.permissions.contains("users.manage_self_roles")
+        {
             return Err(AppError::forbidden(
                 "SELF_ROLE_MODIFICATION_FORBIDDEN",
                 "You are not authorized to modify your own assigned roles",
@@ -597,7 +685,7 @@ impl UserService {
         let user = self.find_user_or_not_found(target_id).await?;
         let target_was_super_admin = self.user_has_super_admin_role(&user).await?;
 
-        if target_was_super_admin && !actor.is_super_admin {
+        if target_was_super_admin && !actor_access.is_super_admin {
             return Err(AppError::forbidden(
                 "PRIVILEGE_ESCALATION_DENIED",
                 "Only a Super Administrator can modify roles of a Super Administrator",
@@ -616,31 +704,28 @@ impl UserService {
         previous_role_names.sort();
 
         let new_role_ids: Vec<ObjectId> = new_roles.iter().map(|r| r.id).collect();
-        let sa_guard = if !new_has_super_admin {
+        let update_result = if !new_has_super_admin {
             let guard = self.super_admin_lock.acquire().await?;
-            let fresh_user = self.find_user_or_not_found(target_id).await?;
-            let fresh_was_sa = self.user_has_super_admin_role(&fresh_user).await?;
-            if fresh_was_sa && !actor.is_super_admin {
-                return Err(AppError::forbidden(
-                    "PRIVILEGE_ESCALATION_DENIED",
-                    "Only a Super Administrator can modify roles of a Super Administrator",
-                ));
+            let guarded_result = async {
+                let fresh_user = self.find_user_or_not_found(target_id).await?;
+                self.ensure_actor_can_manage_target(actor, &fresh_user)
+                    .await?;
+                let fresh_was_sa = self.user_has_super_admin_role(&fresh_user).await?;
+                if fresh_was_sa && fresh_user.status == AccountStatus::Active {
+                    self.ensure_not_last_active_super_admin().await?;
+                }
+                self.user_repo
+                    .update_roles(target_id, &new_role_ids, BsonDateTime::now())
+                    .await
             }
-            if fresh_was_sa && fresh_user.status == AccountStatus::Active {
-                self.ensure_not_last_active_super_admin().await?;
-            }
-            Some(guard)
-        } else {
-            None
-        };
-
-        let update_result = self
-            .user_repo
-            .update_roles(target_id, &new_role_ids, BsonDateTime::now())
             .await;
-        if let Some(guard) = sa_guard {
             guard.release().await;
-        }
+            guarded_result
+        } else {
+            self.user_repo
+                .update_roles(target_id, &new_role_ids, BsonDateTime::now())
+                .await
+        };
         let updated = update_result?
             .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
 
@@ -759,15 +844,48 @@ impl UserService {
         Ok(roles)
     }
 
+    async fn resolve_fresh_actor_access(
+        &self,
+        actor: &AuthenticatedUser,
+    ) -> Result<crate::middleware::authorization::ResolvedAccess, AppError> {
+        let fresh_actor = self
+            .user_repo
+            .find_by_id(actor.user_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::unauthorized("INVALID_SESSION", "Account associated with token not found")
+            })?;
+        let now = BsonDateTime::now();
+        if fresh_actor.status != AccountStatus::Active || fresh_actor.is_temporarily_locked(now) {
+            return Err(AppError::forbidden(
+                "ACCOUNT_INACTIVE",
+                "Account is no longer active",
+            ));
+        }
+        self.permission_cache
+            .resolve_user_access_uncached(
+                &fresh_actor.roles,
+                &self.role_repo,
+                &self.permission_repo,
+            )
+            .await
+    }
+
     async fn ensure_actor_can_assign_roles(
         &self,
         actor: &AuthenticatedUser,
         roles: &[Role],
     ) -> Result<(), AppError> {
-        let actor_access = self
-            .permission_cache
-            .resolve_user_access_uncached(&actor.role_ids, &self.role_repo, &self.permission_repo)
-            .await?;
+        let actor_access = self.resolve_fresh_actor_access(actor).await?;
+        self.ensure_access_can_assign_roles(&actor_access, roles)
+            .await
+    }
+
+    async fn ensure_access_can_assign_roles(
+        &self,
+        actor_access: &crate::middleware::authorization::ResolvedAccess,
+        roles: &[Role],
+    ) -> Result<(), AppError> {
         if actor_access.is_super_admin {
             return Ok(());
         }
@@ -810,11 +928,8 @@ impl UserService {
             return Ok(());
         }
 
-        // Resolve both actor and target access directly from DB for security-critical mutation guards.
-        let actor_access = self
-            .permission_cache
-            .resolve_user_access_uncached(&actor.role_ids, &self.role_repo, &self.permission_repo)
-            .await?;
+        // Resolve both fresh actor and target access directly from DB for security-critical mutation guards.
+        let actor_access = self.resolve_fresh_actor_access(actor).await?;
         if actor_access.is_super_admin {
             return Ok(());
         }

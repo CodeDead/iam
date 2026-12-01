@@ -208,6 +208,40 @@ async fn mongodb_repositories_indexes_and_seeding() {
             .unwrap()
     );
 
+    // 6. Verify DistributedMutex server-time ($$NOW) lease acquisition, release, and re-acquisition
+    let lock = auth_backend::database::mongodb::DistributedMutex::with_mongodb(
+        "integration_test_lock",
+        &db.database,
+    );
+    let guard = lock.acquire().await.unwrap();
+    guard.release().await;
+    let guard2 = lock.acquire().await.unwrap();
+    guard2.release().await;
+
+    // 7. Verify legacy non-collated roles.role_name_unique index migrates cleanly on ensure_indexes
+    let roles_coll = db.database.collection::<mongodb::bson::Document>("roles");
+    roles_coll.drop_index("role_name_unique").await.unwrap();
+    roles_coll
+        .create_index(
+            mongodb::IndexModel::builder()
+                .keys(mongodb::bson::doc! { "name": 1 })
+                .options(
+                    mongodb::options::IndexOptions::builder()
+                        .unique(true)
+                        .name("role_name_unique".to_string())
+                        .build(),
+                )
+                .build(),
+        )
+        .await
+        .unwrap();
+    db.ensure_indexes(
+        state.settings.app.audit_log_retention_days,
+        state.settings.jwt.revoked_token_retention_seconds,
+    )
+    .await
+    .unwrap();
+
     // Cleanup ephemeral test database
     db.database.drop().await.unwrap();
 }

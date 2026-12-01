@@ -9,6 +9,8 @@ pub struct Role {
     pub description: String,
     pub permissions: Vec<ObjectId>,
     pub is_system: bool,
+    #[serde(default)]
+    pub version: u64,
     pub created_at: BsonDateTime,
     pub updated_at: BsonDateTime,
 }

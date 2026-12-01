@@ -122,6 +122,7 @@ impl OrganisationRepository for MongoOrganisationRepository {
         let options = FindOptions::builder()
             .sort(doc! { "created_at": -1 })
             .limit(1000)
+            .max_time(Duration::from_secs(10))
             .build();
         let cursor = self
             .collection
@@ -133,6 +134,9 @@ impl OrganisationRepository for MongoOrganisationRepository {
     }
 
     async fn count_active_owned_by_user(&self, user_id: ObjectId) -> Result<u64, AppError> {
+        let opts = CountOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         let count = self
             .collection
             .count_documents(doc! {
@@ -144,6 +148,7 @@ impl OrganisationRepository for MongoOrganisationRepository {
                     }
                 }
             })
+            .with_options(opts)
             .await?;
         Ok(count)
     }
@@ -152,6 +157,9 @@ impl OrganisationRepository for MongoOrganisationRepository {
         &self,
         user_id: ObjectId,
     ) -> Result<Vec<Organisation>, AppError> {
+        let options = FindOptions::builder()
+            .max_time(Duration::from_secs(10))
+            .build();
         let cursor = self
             .collection
             .find(doc! {
@@ -163,6 +171,7 @@ impl OrganisationRepository for MongoOrganisationRepository {
                     }
                 }
             })
+            .with_options(options)
             .await?;
         let items: Vec<Organisation> = cursor.try_collect().await?;
         Ok(items)

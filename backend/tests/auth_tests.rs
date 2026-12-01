@@ -2178,3 +2178,24 @@ async fn settings_origin_and_cookie_domain_edge_cases() {
     trailing_hyphen_domain.cookie.domain = "bad-.example.com".to_string();
     assert!(trailing_hyphen_domain.validate_security().is_err());
 }
+
+#[actix_web::test]
+async fn whitespace_only_body_refresh_token_is_treated_as_absent() {
+    let state = create_test_app_state().await.unwrap();
+    let app = test::init_service(
+        App::new().configure(|cfg| configure_app_services(cfg, web::Data::new(state.clone()))),
+    )
+    .await;
+
+    let missing_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .set_json(json!({ "refresh_token": "   " }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(missing_resp.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = test::read_body_json(missing_resp).await;
+    assert_eq!(body["error"]["code"], "MISSING_REFRESH_TOKEN");
+}

@@ -74,11 +74,12 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Security audit Rust dependencies
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          cargo-lock-path: backend/Cargo.lock
+        # Ignore RUSTSEC-2023-0071 (transitive rsa crate via jsonwebtoken; backend uses EdDSA exclusively)
+        run: cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071
 
       - name: Stop MongoDB container
         if: always()
@@ -183,24 +184,32 @@ jobs:
           VAR_URL: ${{ vars.VITE_API_BASE_URL }}
         run: |
           raw_input="${INPUT_URL}"
-          raw="${raw_input:-${VAR_URL:-/api/v1}}"
           # Trim only leading/trailing spaces and tabs (preserve newlines so control-char check catches them)
-          raw="${raw#"${raw%%[!$' \t']*}"}"
-          raw="${raw%"${raw##*[!$' \t']}"}"
-          if [ -z "$raw" ]; then
+          trimmed_input="${raw_input#"${raw_input%%[!$' \t']*}"}"
+          trimmed_input="${trimmed_input%"${trimmed_input##*[!$' \t']}"}"
+          if [[ -n "$trimmed_input" ]]; then
+            raw="$trimmed_input"
+            is_custom="true"
+          else
+            raw="${VAR_URL:-/api/v1}"
+            raw="${raw#"${raw%%[!$' \t']*}"}"
+            raw="${raw%"${raw##*[!$' \t']}"}"
+            is_custom="false"
+          fi
+          if [[ -z "$raw" ]]; then
             raw="/api/v1"
           fi
           if [[ "$raw" =~ [[:cntrl:][:space:]] ]]; then
             echo "VITE_API_BASE_URL must not contain whitespace or control characters" >&2
             exit 1
           fi
-          if [[ ! "$raw" =~ ^(https://[^/[:space:]]+(/.*)?|http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?|/([^/[:space:]].*)?)$ ]]; then
-            echo "VITE_API_BASE_URL must be a root-relative path starting with / (not //), an https:// URL, or a loopback http:// URL" >&2
+          if [[ "$raw" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/]*@ ]]; then
+            echo "VITE_API_BASE_URL must not contain embedded credentials" >&2
             exit 1
           fi
-          is_custom="false"
-          if [[ -n "${raw_input//[[:space:]]/}" ]]; then
-            is_custom="true"
+          if [[ ! "$raw" =~ ^([Hh][Tt][Tt][Pp][Ss]://[^/[:space:]]+(/.*)?|[Hh][Tt][Tt][Pp]://([Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?|/([^/[:space:]].*)?)$ ]]; then
+            echo "VITE_API_BASE_URL must be a root-relative path starting with / (not //), an https:// URL, or a loopback http:// URL" >&2
+            exit 1
           fi
           printf 'value=%s\n' "$raw" >> "$GITHUB_OUTPUT"
           printf 'is_custom=%s\n' "$is_custom" >> "$GITHUB_OUTPUT"
